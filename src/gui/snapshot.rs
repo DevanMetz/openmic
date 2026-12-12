@@ -268,7 +268,7 @@ fn native_helper_text_and_links_remain_readable_when_the_system_theme_changes() 
                         DEFAULT_MIC_HELP,
                         "How loud you are going in",
                         "Keeps your voice, drops the room",
-                        "Start OpenMic to see your voice live",
+                        "Start to see your mic",
                         "DeepFilterNet",
                     ],
                     super::Page::Soundboard => &[
@@ -673,6 +673,68 @@ pub(super) fn demo_frames() -> Vec<ScopeFrame> {
 }
 
 #[test]
+#[ignore = "renders device warnings, partial take and transcript feedback"]
+fn snapshot_routing_and_recovery() {
+    let mut app = App::stopped(Settings {
+        microphone: "USB Microphone".into(),
+        monitor_output: "Headphones".into(),
+        ..Default::default()
+    });
+    app.inputs = vec![app.settings.microphone.clone()];
+    app.outputs = vec![app.settings.monitor_output.clone()];
+    app.start_engine();
+    snapshot(&mut app, "setup", egui::vec2(700., 420.), 1.25, true);
+    app.outputs
+        .push("CABLE Input (VB-Audio Virtual Cable)".into());
+    app.settings.output = app.outputs[0].clone();
+    app.settings.setup.discord = true;
+    app.settings.setup.tested = true;
+    app.waiting_for_device = false;
+    app.engine = Some(crate::engine::Engine::for_test());
+    app.demo_frames = demo_frames();
+    snapshot(&mut app, "other-output", egui::vec2(700., 750.), 1.25, true);
+    app.settings.output = app.outputs[1].clone();
+    snapshot(&mut app, "voice-live", egui::vec2(760., 800.), 1.25, false);
+
+    app.page = super::Page::Record;
+    let rec = crate::record::Recorder::from_samples_for_test(&vec![0.25; 96000 * 5]);
+    rec.report_error_for_test("Microphone disconnected");
+    app.recorder = Some(rec);
+    app.poll_recording();
+    app.updater
+        .set_status_for_test(crate::update::Status::Ready(
+            crate::update::Release::sample("v0.19.0"),
+        ));
+    snapshot(
+        &mut app,
+        "update-blocked",
+        egui::vec2(760., 530.),
+        1.25,
+        true,
+    );
+
+    app.take = None;
+    app.page = super::Page::Dictation;
+    app.updater.set_status_for_test(crate::update::Status::Idle);
+    app.settings.hotkeys.dictate = Some("Ctrl+Shift+D".into());
+    app.settings.dictation_copy_only = true;
+    app.last_dictation = "Send the notes after the meeting.".into();
+    app.dictation_status = ("Transcript ready to copy".into(), super::GREEN);
+    let dir = tempfile::tempdir().unwrap();
+    let _isolated = crate::dictation::use_model_directory_for_test(dir.path());
+    let model = app.settings.speech_model.directory_for_test();
+    std::fs::create_dir_all(&model).unwrap();
+    std::fs::write(model.join("config.json"), []).unwrap();
+    snapshot(
+        &mut app,
+        "dictation-result",
+        egui::vec2(760., 520.),
+        1.25,
+        true,
+    );
+}
+
+#[test]
 #[ignore]
 fn snapshot_voice_page() {
     for (dark, theme) in [(true, "dark"), (false, "light")] {
@@ -743,6 +805,8 @@ fn snapshot_pages() {
         });
         app.page = page;
         if page == super::Page::Soundboard {
+            app.settings.output = "CABLE Input (VB-Audio Virtual Cable)".into();
+            app.engine = Some(crate::engine::Engine::for_test());
             let playing = super::clip_key(&app.settings.sounds[0].path);
             let paused = super::clip_key(&app.settings.sounds[1].path);
             app.playing.push(playing);

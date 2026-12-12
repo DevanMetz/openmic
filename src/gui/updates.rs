@@ -199,16 +199,17 @@ impl App {
                             self.install_update(&ctx);
                             ui.ctx().request_repaint();
                         }
+                        let (message, color) = match blocker {
+                            Some(reason) => (reason.to_owned(), AMBER),
+                            None => (format!("{} ready", release.tag), GREEN),
+                        };
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("{} ready", release.tag))
-                                    .color(widgets::text_color(ui, GREEN)),
+                                RichText::new(&message).color(widgets::text_color(ui, color)),
                             )
                             .truncate(),
                         )
-                        .on_hover_text(
-                            "Downloaded and checked against the release's SHA-256 checksum",
-                        );
+                        .on_hover_text(message);
                     }
                     Status::Downloading(release) => {
                         let cancelling = self.updater.download_cancelling();

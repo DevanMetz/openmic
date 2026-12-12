@@ -1,5 +1,5 @@
 //! The strip: OpenMic collapsed to a thin always-on-top bar for everyday
-//! use. The microphone shows what Discord hears (green while your voice goes
+//! use. The microphone shows processed mic activity (green while your voice goes
 //! out, red when muted; click it to mute), then your starred pads, the
 //! preset (click for the next one) and a button to expand back to the full
 //! window. Buttons are as wide as their names, and pads come first: when the
@@ -163,7 +163,7 @@ impl App {
                 muted: self.settings.mute,
             },
             Some(_) if self.settings.mute => Meter::Muted,
-            Some(engine) => Meter::Live(to_db(engine.stats().out_peak)),
+            Some(engine) => Meter::Live(to_db(engine.stats().mic_peak)),
         }
     }
 
@@ -817,7 +817,7 @@ fn pad_button(
     let (action, hint) = if pad.loading {
         ("Cancel loading", "Loading… Click to cancel")
     } else if pad.playing {
-        ("Pause", "Click to pause")
+        ("Pause", "Playing. Click to pause")
     } else if pad.paused {
         ("Resume", "Paused. Click to resume")
     } else if pad.failed() {
@@ -2477,7 +2477,7 @@ mod tests {
         let error = "Reconnect the audio drive before retrying";
         for (state, action, hint) in [
             ("ready", "Play", "Click to play"),
-            ("playing", "Pause", "Click to pause"),
+            ("playing", "Pause", "Playing. Click to pause"),
             ("paused", "Resume", "Paused. Click to resume"),
             ("failed", "Retry", "Click to retry"),
             ("loading", "Cancel loading", "Loading… Click to cancel"),
@@ -2853,7 +2853,8 @@ mod tests {
             .1
             .center();
         for (dark, theme) in [(true, "dark"), (false, "light")] {
-            let mut preview = StripPreview(s.clone(), Meter::Live(-20.0));
+            // The horn is playing, but the mic itself is quiet.
+            let mut preview = StripPreview(s.clone(), Meter::Live(-60.0));
             for (width, name) in [(600.0, "strip-playback"), (200.0, "strip-playback-narrow")] {
                 let image = super::super::snapshot::snapshot(
                     &mut preview,

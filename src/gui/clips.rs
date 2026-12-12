@@ -91,22 +91,13 @@ impl App {
         } else {
             self.clip_progress_buf.clear();
         }
-        if self.clip_progress_buf.is_empty() {
-            if !self.playing.is_empty() {
-                self.playing.clear();
+        self.playing.clear();
+        self.pad_progress.clear();
+        for clip in &self.clip_progress_buf {
+            if !clip.paused {
+                self.playing.push(clip.key);
             }
-            if !self.pad_progress.is_empty() {
-                self.pad_progress.clear();
-            }
-        } else {
-            self.playing.clear();
-            self.pad_progress.clear();
-            for clip in &self.clip_progress_buf {
-                if !clip.paused {
-                    self.playing.push(clip.key);
-                }
-                self.pad_progress.insert(clip.key, *clip);
-            }
+            self.pad_progress.insert(clip.key, *clip);
         }
         if self.pad_progress.is_empty()
             && (self.sound_status.0.starts_with("Playing")
@@ -178,10 +169,13 @@ impl App {
     }
 
     pub(super) fn cache_clip(&mut self, path: PathBuf, mut clip: CachedClip) {
+        use crate::decode::MAX_CACHED_SAMPLES;
+        if clip.samples.len() > MAX_CACHED_SAMPLES {
+            return;
+        }
         self.forget_clip(&path);
         // Keep the cache to about ten minutes of audio (~110 MB) via LRU eviction
         // instead of discarding every hot clip at once.
-        const MAX_CACHED_SAMPLES: usize = dsp::SR as usize * 600;
         let mut cached: usize = self
             .clip_cache
             .values()
@@ -1397,7 +1391,7 @@ mod tests {
         }
         let output = draw_board(&mut app, &ctx, Vec::new());
         text_rect(&output, "Clip volume");
-        text_rect(&output, "Preview");
+        text_rect(&output, "Preview locally");
         text_rect(&output, "Trim");
         text_rect(&output, "Start");
         text_rect(&output, "End");
@@ -1417,7 +1411,7 @@ mod tests {
         );
         let ctx = egui::Context::default();
         open_trim_menu(&mut app, &ctx, "preview");
-        let pos = text_rect(&draw_board(&mut app, &ctx, Vec::new()), "Preview").center();
+        let pos = text_rect(&draw_board(&mut app, &ctx, Vec::new()), "Preview locally").center();
         for pressed in [true, false] {
             draw_board(
                 &mut app,
@@ -1457,7 +1451,7 @@ mod tests {
         );
         let ctx = egui::Context::default();
         open_trim_menu(&mut app, &ctx, "tone");
-        let pos = text_rect(&draw_board(&mut app, &ctx, Vec::new()), "Preview").center();
+        let pos = text_rect(&draw_board(&mut app, &ctx, Vec::new()), "Preview locally").center();
         for pressed in [true, false] {
             draw_board(
                 &mut app,
@@ -6586,7 +6580,7 @@ mod tests {
             }
             expected.extend(["Show on the strip", "Start", "End", "Reset"]);
             if !long {
-                expected.push("Preview");
+                expected.push("Preview locally");
             }
             expected.push("Remove from soundboard");
             assert_eq!(visited, expected);
@@ -8357,9 +8351,9 @@ mod tests {
             draw_board(&mut app, &ctx, Vec::new());
             let output = draw_board(&mut app, &ctx, Vec::new());
             let label = if paused {
-                "WAV · 0.5 s · Paused"
+                "Paused · 0.5 s"
             } else {
-                "WAV · 0.5 s · Playing"
+                "Playing · 0.5 s"
             };
             text_rect(&output, label);
 
@@ -8384,10 +8378,7 @@ mod tests {
                 app.clip_loads.is_none(),
                 "restarting uses the refreshed cache"
             );
-            text_rect(
-                &draw_board(&mut app, &ctx, Vec::new()),
-                "WAV · 0.2 s · Playing",
-            );
+            text_rect(&draw_board(&mut app, &ctx, Vec::new()), "Playing · 0.2 s");
             let restarted = app.engine.as_ref().unwrap().take_clips();
             assert_eq!(restarted[0].pos, 0);
             assert!(!restarted[0].paused);
@@ -8457,9 +8448,12 @@ mod tests {
                 draw_board_size(&mut app, &ctx, board_size, Vec::new());
             }
             let scrolled = draw_board_size(&mut app, &ctx, board_size, Vec::new());
-            assert!(!scrolled.shapes.iter().any(|shape| matches!(&shape.shape,
+            assert!(
+                !scrolled.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(text) if text.galley.text() == "PLAYBACK"
-                    && shape.clip_rect.contains(text.visual_bounding_rect().center()))), "the board was already scrolled away before revealing the pad");
+                    && shape.clip_rect.contains(text.visual_bounding_rect().center()))),
+                "the board was already scrolled away before revealing the pad"
+            );
             app.begin_pad_rename(&app.settings.sounds[0].clone());
             app.capturing = Some(super::super::Binding::Pad(paths[0].clone()));
             app.trim_clip = Some(paths[2].clone());
@@ -8522,10 +8516,7 @@ mod tests {
                 .expect(
                     "the requested pad is visible, even with another pad of the same name above it",
                 );
-            assert!(
-                egui::Rect::from_min_size(egui::Pos2::ZERO, board_size)
-                    .contains_rect(visible)
-            );
+            assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, board_size).contains_rect(visible));
             assert!(app.pad_to_reveal.is_none());
             assert_eq!(app.engine.as_ref().unwrap().clip_progress(), before);
             assert_eq!(app.sound_status, status);

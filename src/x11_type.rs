@@ -22,8 +22,21 @@ use xkeysym::Keysym;
 /// Matches the Windows typer: a held Ctrl or Alt would turn the text into shortcuts.
 const MODIFIER_WAIT: Duration = Duration::from_secs(3);
 
-/// Type `text` into whichever X11 window has keyboard focus.
-pub(crate) fn type_text(text: &str, cancel: &AtomicBool) -> Result<()> {
+pub(crate) fn focused_window() -> Option<u32> {
+    if session_block_from_env().is_some() {
+        return None;
+    }
+    let (conn, _) = RustConnection::connect(None).ok()?;
+    let window = conn.get_input_focus().ok()?.reply().ok()?.focus;
+    (window > 1).then_some(window)
+}
+
+#[cfg(test)]
+fn type_text(text: &str, cancel: &AtomicBool) -> Result<()> {
+    type_to_window(text, cancel, focused_window().unwrap_or(0))
+}
+
+pub(crate) fn type_to_window(text: &str, cancel: &AtomicBool, target: u32) -> Result<()> {
     let text = normalize_for_typing(text);
     if text.is_empty() {
         return Ok(());
@@ -57,9 +70,10 @@ pub(crate) fn type_text(text: &str, cancel: &AtomicBool) -> Result<()> {
         per,
     };
     for keysym in keysyms {
-        // Once characters are going out, finish the phrase. Cancelling after
-        // a partial insert would hide the transcript while the other app
-        // already has some of the words.
+        cancelled(cancel)?;
+        if target <= 1 || conn.get_input_focus()?.reply()?.focus != target {
+            bail!("The destination changed");
+        }
         bind_and_press(&conn, scratch, per, keysym)?;
         discard_events(&conn);
     }

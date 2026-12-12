@@ -1,5 +1,5 @@
-//! "Test my mic": record a few seconds, then play them back raw and as
-//! Discord would hear them, on your own headphones or speakers. Cleaning
+//! "Test my mic": record a few seconds, then play them back raw or
+//! cleaned on your own headphones or speakers. Cleaning
 //! uses the current settings each time, so you can tune and listen again.
 
 use std::sync::Arc;
@@ -57,6 +57,7 @@ pub(super) struct MicTest {
     cleaning: Option<Cleaning>,
     player: Option<(Player, Version)>,
     status: Option<Status>,
+    default_output: Option<String>,
     /// Focus recording after cancellation; keyboard input also reveals it.
     record_focus: Option<bool>,
 }
@@ -212,7 +213,7 @@ impl App {
                         Version::Cleaned if fallback => {
                             "Playing RNNoise fallback; DeepFilterNet unavailable".into()
                         }
-                        Version::Cleaned => "Playing what Discord hears".into(),
+                        Version::Cleaned => "Playing cleaned mic locally".into(),
                     },
                     if fallback { AMBER } else { GREEN },
                 ));
@@ -289,6 +290,13 @@ impl App {
             match result {
                 Ok(Some(samples)) if !samples.is_empty() => {
                     test.raw = Some(Arc::new(samples));
+                    #[cfg(not(test))]
+                    {
+                        use cpal::traits::HostTrait;
+                        test.default_output = cpal::default_host()
+                            .default_output_device()
+                            .map(|d| d.to_string());
+                    }
                     test.cleaned = None;
                     test.status = Some(("Now compare: Raw, then Cleaned".into(), GREEN));
                     self.clean_test(false);
@@ -436,6 +444,20 @@ impl App {
                 } else if self.mic_test.cleaning.is_some() {
                     ui.spinner();
                 }
+            }
+            if self.mic_test.raw.is_some() && !self.mic_test.recording() {
+                let selected = self.preview_output();
+                let output = if selected.is_empty() {
+                    self.mic_test.default_output.as_deref().unwrap_or("system default")
+                } else {
+                    &selected
+                };
+                let hint = if playback::is_cable(output) || output == self.settings.output {
+                    "Choose a separate monitor for local playback".to_owned()
+                } else {
+                    format!("Local preview · {output} · Cleaned ignores mute")
+                };
+                ui.weak(hint);
             }
             if let Some((text, color)) = &self.mic_test.status {
                 ui.label(RichText::new(text).small().color(widgets::text_color(ui, *color)));
@@ -1070,13 +1092,13 @@ mod tests {
             (Role::Slider, "Your mic"),
             (Role::Slider, "Remove rumble"),
             (Role::Slider, "Remove noise"),
-            (Role::Slider, "Only my voice"),
+            (Role::Slider, "Speech gate"),
             (Role::Slider, "Quiet cut-off"),
-            (Role::Slider, "To Discord"),
+            (Role::Slider, "Mic output"),
             (Role::Slider, "Hear yourself"),
             (Role::CheckBox, "Remove rumble"),
             (Role::CheckBox, "Remove noise"),
-            (Role::CheckBox, "Only my voice"),
+            (Role::CheckBox, "Speech gate"),
             (Role::CheckBox, "Quiet cut-off"),
             (Role::CheckBox, "Hear yourself"),
             (Role::Link, "DeepFilterNet"),
@@ -1218,9 +1240,9 @@ mod tests {
                             "Your mic" => expected.input_gain_db = 4.0,
                             "Remove rumble" => expected.highpass_hz = 138.0,
                             "Remove noise" => expected.strength = 0.75,
-                            "Only my voice" => expected.voice_threshold = 0.62,
+                            "Speech gate" => expected.voice_threshold = 0.62,
                             "Quiet cut-off" => expected.gate_threshold_db = -42.0,
-                            "To Discord" => expected.output_gain_db = -2.0,
+                            "Mic output" => expected.output_gain_db = -2.0,
                             "Hear yourself" => monitor = 0.45,
                             _ => unreachable!(),
                         }
@@ -1229,7 +1251,7 @@ mod tests {
                         match label {
                             "Remove rumble" => expected.highpass = !expected.highpass,
                             "Remove noise" => expected.strength = 0.0,
-                            "Only my voice" => expected.voice_gate = !expected.voice_gate,
+                            "Speech gate" => expected.voice_gate = !expected.voice_gate,
                             "Quiet cut-off" => expected.gate = !expected.gate,
                             "Hear yourself" => monitor_on = !monitor_on,
                             _ => unreachable!(),

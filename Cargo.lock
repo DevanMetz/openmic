@@ -3791,7 +3791,7 @@ dependencies = [
 
 [[package]]
 name = "openmic"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3829,8 +3829,6 @@ dependencies = [
  "tract-pulse",
  "tray-icon",
  "ureq",
- "wayland-client",
- "wayland-protocols-misc",
  "windows",
  "windows-core",
  "winreg",

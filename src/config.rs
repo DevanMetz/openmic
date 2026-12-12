@@ -60,6 +60,9 @@ pub struct Settings {
     pub speech_model: SpeechModel,
     /// Dictate while the shortcut is held; otherwise it starts and stops.
     pub dictation_hold: bool,
+    pub dictation_copy_only: bool,
+    #[cfg(target_os = "linux")]
+    pub allow_wayland_typing: bool,
     /// Look for a new OpenMic release on GitHub once a day.
     pub check_for_updates: bool,
     /// OpenMic is collapsed to the strip (the main window hidden); it
@@ -117,6 +120,9 @@ impl Default for Settings {
             saved_default_mic: None,
             speech_model: SpeechModel::default(),
             dictation_hold: true,
+            dictation_copy_only: false,
+            #[cfg(target_os = "linux")]
+            allow_wayland_typing: false,
             check_for_updates: true,
             collapsed: false,
             minimize_to_strip: true,

@@ -267,6 +267,7 @@ pub struct App {
     dictation: Dictation,
     /// Speech being recorded or finalized for dictation.
     dictating: Option<DictationRecording>,
+    dictation_destination: dictation::Delivery,
     /// Most recent result; live listening/transcription indicators use their own state.
     dictation_status: Status,
     /// The words most recently recognized, including when typing was blocked.
@@ -433,6 +434,7 @@ impl App {
             hotkey_status: (String::new(), MUTED),
             dictation: Dictation::new(|| {}),
             dictating: None,
+            dictation_destination: dictation::Delivery::Copy,
             dictation_status: (String::new(), MUTED),
             last_dictation: String::new(),
             hidden: false,
@@ -489,6 +491,24 @@ impl App {
         }
     }
 
+    fn sync_monitor(&mut self) {
+        if let Some(engine) = self.engine.as_mut() {
+            let name = &self.settings.monitor_output;
+            let active = (self.settings.monitor || self.settings.monitor_clips)
+                && !name.is_empty()
+                && self.outputs.contains(name);
+            engine.set_monitor(active.then_some(name.as_str()), &self.settings.output);
+        }
+    }
+
+    fn needs_monitor(&self) -> bool {
+        (self.settings.monitor || self.settings.monitor_clips)
+            && self
+                .engine
+                .as_ref()
+                .is_some_and(|engine| !engine.has_monitor())
+    }
+
     fn apply_live(&mut self) {
         if let Some(engine) = &self.engine {
             engine.set_params(self.params());
@@ -542,29 +562,12 @@ impl App {
         let monitor = &self.settings.monitor_output;
         let monitor_present = !monitor.is_empty() && self.outputs.contains(monitor);
         let missing = [
-            (
-                &self.settings.microphone,
-                &self.inputs,
-                "a microphone",
-                true,
-            ),
-            (
-                &self.settings.output,
-                &self.outputs,
-                "a processed output",
-                true,
-            ),
-            // Only wait for the monitor when it is switched on.
-            (
-                monitor,
-                &self.outputs,
-                "a monitor output",
-                self.settings.monitor || self.settings.monitor_clips,
-            ),
+            (&self.settings.microphone, &self.inputs, "a microphone"),
+            (&self.settings.output, &self.outputs, "a processed output"),
         ]
         .into_iter()
-        .find(|(name, pool, _, needed)| *needed && !pool.contains(name))
-        .map(|(name, _, fallback, _)| {
+        .find(|(name, pool, _)| !pool.contains(name))
+        .map(|(name, _, fallback)| {
             if name.is_empty() {
                 fallback
             } else {
@@ -577,14 +580,7 @@ impl App {
             self.status = (short(&format!("Waiting for {name} to connect")), AMBER);
             return;
         }
-        // Open the monitor whenever it's plugged in, so switching it on is
-        // instant; it can't share the processed output's device. Linux opens
-        // it only while monitoring: PulseAudio clients can hold fewer streams.
-        let monitor_wanted = if cfg!(windows) {
-            self.settings.monitor || self.settings.monitor_clips || *monitor != self.settings.output
-        } else {
-            self.settings.monitor || self.settings.monitor_clips
-        };
+        let monitor_wanted = self.settings.monitor || self.settings.monitor_clips;
         let monitor = (monitor_present && monitor_wanted).then_some(monitor.as_str());
         match Engine::start(
             &self.settings.microphone,
@@ -722,12 +718,20 @@ impl App {
     ) {
         let had_cable = cable_input(&self.outputs).is_some();
         let cable_appeared = !had_cable && cable_input(&outputs).is_some();
+        let previous = (
+            self.settings.microphone.clone(),
+            self.settings.output.clone(),
+        );
         let changed = self.apply_devices(inputs, outputs, cable_appeared, replace_missing);
         if changed {
             self.touch();
         }
-        if self.engine.is_some() && changed {
-            self.restart_engine();
+        if self.engine.is_some() {
+            if previous.0 != self.settings.microphone || previous.1 != self.settings.output {
+                self.restart_engine();
+            } else {
+                self.sync_monitor();
+            }
         } else if self.waiting_for_device && self.engine.is_none() {
             // Retry even when the saved names did not change. Stop cancels
             // this request, regardless of the automatic-start preference.
@@ -765,6 +769,9 @@ impl App {
     }
 
     fn poll_engine(&mut self) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.poll_monitor();
+        }
         let err = self.engine.as_mut().and_then(Engine::take_error);
         if let Some(e) = err {
             logfile::error(format_args!("processing failed: {e}"));
@@ -820,9 +827,8 @@ impl App {
             return;
         }
 
-        let want = running
-            && default_mic
-            && cable_input(&self.outputs) == Some(&self.settings.output);
+        let want =
+            running && default_mic && cable_input(&self.outputs) == Some(&self.settings.output);
         if !want && self.settings.saved_default_mic.is_none() {
             self.default_mic_sync
                 .complete(running, &self.settings.output, default_mic);
@@ -1490,6 +1496,7 @@ impl App {
         // An empty choice falls back to the system default microphone.
         match Recorder::start(Source::Microphone, &self.settings.microphone) {
             Ok(recorder) => {
+                self.dictation_destination = dictation::Delivery::Copy;
                 self.dictating = Some(DictationRecording {
                     recorder,
                     model: self.settings.speech_model,
@@ -1507,10 +1514,14 @@ impl App {
     /// Stop recording and type what was said.
     fn stop_dictation(&mut self) {
         if let Some(recording) = &mut self.dictating {
+            if !recording.recorder.is_stopping() {
+                self.dictation_destination = dictation::Delivery::capture(&self.settings);
+            }
             recording.recorder.stop_capture();
         }
         if let Some((model, take)) = self.finish_dictation() {
-            self.dictation.transcribe(model, take);
+            self.dictation
+                .enqueue(model, take, self.dictation_destination);
         }
     }
 
@@ -1574,6 +1585,10 @@ impl App {
                     logfile::warn(format_args!("speech model download failed: {e}"));
                     (short(&e), RED)
                 }
+                dictation::Event::ReadyToCopy(text) => {
+                    self.last_dictation = text;
+                    ("Transcript ready to copy".into(), GREEN)
+                }
                 dictation::Event::Transcribed { text, typing_error } => {
                     self.last_dictation = text;
                     match typing_error {
@@ -1612,7 +1627,7 @@ impl App {
         self.poll_clip_import(ctx);
         self.poll_updates();
         self.sync_default_mic();
-        if (cable_input(&self.outputs).is_none() || self.waiting_for_device)
+        if (cable_input(&self.outputs).is_none() || self.waiting_for_device || self.needs_monitor())
             && self.last_device_poll.elapsed() >= DEVICE_POLL
         {
             self.last_device_poll = Instant::now();
@@ -1697,7 +1712,8 @@ impl eframe::App for App {
                 crate::update::Status::Checking | crate::update::Status::Downloading(_)
             );
         let live_scope_visible = !self.hidden && self.page == Page::Voice && self.engine.is_some();
-        let meter_live = self.strip_visible() && (self.engine.is_some() || !self.playing.is_empty());
+        let meter_live =
+            self.strip_visible() && (self.engine.is_some() || !self.playing.is_empty());
         let frame_time = if live_scope_visible || (!self.hidden && active_job) || meter_live {
             33
         } else if !self.hidden && self.engine.is_some() {
@@ -1763,10 +1779,13 @@ impl eframe::App for App {
             ui.separator();
             // The window can be shorter than a page (a small laptop
             // screen): pages scroll, the sidebar stays put.
+            let scroll = &mut ui.spacing_mut().scroll;
+            scroll.floating = true;
+            scroll.floating_width = 3.0;
+            scroll.dormant_handle_opacity = 0.65;
             ScrollArea::vertical()
                 .id_salt(self.page.title())
                 .auto_shrink([false; 2])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| match self.page {
                     Page::Voice => self.draw_mic_tab(ui),
                     Page::Soundboard => self.draw_sound_tab(ui),
@@ -1805,10 +1824,8 @@ fn sidebar_nav_item(
     label: &str,
     accent_override: Option<Color32>,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 28.0),
-        egui::Sense::click(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
@@ -1996,10 +2013,7 @@ impl App {
                     egui::Sense::hover(),
                 );
                 ui.add_space(4.0);
-                ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 6.0),
-                    egui::Sense::hover(),
-                );
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
                 ui.add_space(4.0);
                 self.draw_status_details(ui);
             });
@@ -2061,7 +2075,7 @@ impl App {
                     }
                 });
                 ui.add_space(4.0);
-                // What Discord hears.
+                // Combined output after the soundboard mix.
                 let level = self.engine.as_ref().map(|e| e.stats().out_peak);
                 let (rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 6.0),
@@ -2126,17 +2140,33 @@ impl App {
                 .wrap(),
             );
         }
+        if self.default_mic_sync.attempted.is_some() {
+            ui.colored_label(widgets::text_color(ui, AMBER), "Default mic change pending");
+        }
+        if self.waiting_for_device {
+            ui.weak("Stop cancels the wait");
+        }
+        let output = self.settings.output.trim();
+        let live = if output.is_empty() {
+            "Processing".to_owned()
+        } else {
+            format!("To {output}")
+        };
         let (state, color) = match (self.engine.is_some(), self.settings.mute) {
             (true, true) => ("Muted", RED),
-            (true, false) => ("Live: Discord hears you", GREEN),
+            (true, false) => (live.as_str(), GREEN),
             (false, _) if self.waiting_for_device => ("Waiting for a device", AMBER),
             (false, _) => ("Stopped", MUTED),
         };
-        ui.label(
-            RichText::new(format!("• {state}"))
-                .strong()
-                .color(widgets::text_color(ui, color)),
-        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("• {state}"))
+                    .strong()
+                    .color(widgets::text_color(ui, color)),
+            )
+            .truncate(),
+        )
+        .on_hover_text(state);
     }
 }
 
@@ -2175,6 +2205,9 @@ fn file_name(path: &Path) -> String {
 }
 
 fn clock_time(duration: Duration) -> String {
+    if !duration.is_zero() && duration < Duration::from_secs(1) {
+        return format!("{} ms", duration.as_millis().max(1));
+    }
     let seconds = duration.as_secs();
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
@@ -3622,6 +3655,12 @@ mod tests {
     }
 
     #[test]
+    fn short_take_shows_its_duration() {
+        assert_eq!(clock_time(Duration::from_millis(500)), "500 ms");
+        assert_eq!(clock_time(Duration::from_secs(60)), "1:00");
+    }
+
+    #[test]
     fn device_poll_retries_unchanged_saved_routes() {
         let mut app = App::stopped(Settings {
             microphone: "USB mic".into(),
@@ -3639,10 +3678,10 @@ mod tests {
             names(&["CABLE Input"]),
             false,
         );
-        assert!(app.waiting_for_device);
+        assert!(!app.waiting_for_device);
         assert_eq!(app.settings.microphone, "USB mic");
         assert_eq!(app.settings.monitor_output, "Headphones");
-        assert_eq!(app.status.0, "Waiting for Headphones to connect");
+        assert!(!app.status.0.starts_with("Waiting for Headphones"));
     }
 
     #[cfg(not(windows))]
@@ -3674,7 +3713,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_monitor_only_blocks_start_while_monitoring() {
+    fn a_missing_monitor_does_not_block_start() {
         let mut app = App::stopped(Settings {
             microphone: "USB mic".into(),
             output: "CABLE Input".into(),
@@ -4552,10 +4591,10 @@ mod tests {
                 ("Your mic", "How loud you are going in"),
                 ("Remove rumble", "Cuts low thumps and hum"),
                 ("Remove noise", "Keeps your voice, drops the room"),
-                ("Only my voice", "Silent when you're not talking"),
+                ("Speech gate", "Opens for any speech"),
                 ("Quiet cut-off", "Mutes anything below a level"),
-                ("To Discord", "How loud Discord hears you"),
-                ("Hear yourself", "What Discord hears, in your headphones"),
+                ("Mic output", "Level before soundboard"),
+                ("Hear yourself", "Processed mic in your headphones"),
             ];
             let mut last_top = 0.0;
             for (title, explain) in rows {

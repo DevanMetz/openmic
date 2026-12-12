@@ -1,41 +1,53 @@
 name: Release
 
-# Push a tag like v0.6.0 to build openmic.exe and attach it to a GitHub release.
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
-  # Read CI results for the tagged commit.
-  checks: read
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
-    runs-on: windows-latest
+  require-ci:
+    runs-on: ubuntu-latest
     steps:
-      # Tests run in CI (the "check" job) on every commit, and releases are
-      # tagged only after it passes. Re-running them here in release mode
-      # recompiled the whole dependency tree and took about 15 minutes, so
-      # require CI's result for this exact commit instead (waiting for a
-      # run still in progress).
-      - name: Require CI to have passed on this commit
-        shell: pwsh
+      - name: Require Windows and Linux CI for this exact revision
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $query = "repos/$env:GITHUB_REPOSITORY/commits/$env:GITHUB_SHA/check-runs?check_name=check"
-          for ($i = 0; $i -lt 60; $i++) {
-            $states = @(gh api $query --jq '.check_runs[] | .conclusion // .status')
-            if ($LASTEXITCODE -ne 0) { throw "could not read CI results" }
-            if ($states -contains 'success') { "CI passed on $env:GITHUB_SHA"; exit 0 }
-            $pending = @($states | Where-Object { $_ -in 'queued', 'in_progress', 'waiting', 'pending', 'requested' })
-            if ($states.Count -gt 0 -and $pending.Count -eq 0) { throw "CI did not pass on $env:GITHUB_SHA ($($states -join ', '))" }
-            if ($states.Count -eq 0 -and $i -ge 5) { throw "no CI run found for $env:GITHUB_SHA; push the commit to a branch or PR first" }
-            "waiting for CI on $env:GITHUB_SHA ($($states -join ', '))"
-            Start-Sleep -Seconds 30
-          }
-          throw "timed out waiting for CI on $env:GITHUB_SHA"
+          set -euo pipefail
+          for attempt in {1..60}; do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" --jq '.workflow_runs | max_by(.id) | .id // empty')
+            if [[ -n "$run" ]]; then
+              jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100")
+              result=$(jq -r --arg sha "$GITHUB_SHA" '
+                [.jobs[] | select(.head_sha == $sha and (.name == "check" or .name == "linux"))] |
+                if any(.[]; .status == "completed" and .conclusion != "success") then "failed"
+                elif (map(.name) | sort) == ["check", "linux"] and all(.[]; .conclusion == "success") then "passed"
+                else "waiting" end' <<< "$jobs")
+              echo "CI run $run on $GITHUB_SHA is $result"
+              case "$result" in
+                passed) exit 0 ;;
+                failed) exit 1 ;;
+              esac
+            elif (( attempt >= 5 )); then
+              echo "No CI run for $GITHUB_SHA" >&2
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "Timed out waiting for both CI jobs" >&2
+          exit 1
+
+  windows-package:
+    needs: require-ci
+    runs-on: windows-latest
+    steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       # Restore the release-profile cache CI keeps on main (see ci.yml);
@@ -72,38 +84,17 @@ jobs:
           python -m pip install --quiet cryptography
           python scripts/sign_release.py "openmic-$env:GITHUB_REF_NAME-windows-x64.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
-            openmic-${{ github.ref_name }}-windows-x64.exe
-            openmic-${{ github.ref_name }}-windows-x64.exe.sha256
-            openmic-${{ github.ref_name }}-windows-x64.exe.sig
-          body_path: docs/releases/${{ github.ref_name }}.md
+          name: windows-package
+          path: openmic-${{ github.ref_name }}-windows-x64.exe*
+          if-no-files-found: error
+          overwrite: true
 
-  linux:
-    needs: release
+  linux-package:
+    needs: require-ci
     runs-on: ubuntu-22.04
     steps:
-      - name: Require Linux CI to have passed on this commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          query="repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=linux"
-          for i in $(seq 1 60); do
-            states=$(gh api "$query" --jq '.check_runs[] | .conclusion // .status')
-            if printf '%s\n' "$states" | grep -qx 'success'; then
-              echo "Linux CI passed on $GITHUB_SHA"
-              exit 0
-            fi
-            if [ -n "$states" ] && ! printf '%s\n' "$states" | grep -Eq 'queued|in_progress|waiting|pending|requested'; then
-              echo "Linux CI did not pass on $GITHUB_SHA ($states)" >&2
-              exit 1
-            fi
-            echo "waiting for Linux CI on $GITHUB_SHA ($states)"
-            sleep 30
-          done
-          echo "timed out waiting for Linux CI on $GITHUB_SHA" >&2
-          exit 1
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -141,10 +132,45 @@ jobs:
         run: |
           python3 -m pip install --quiet cryptography
           python3 scripts/sign_release.py "openmic-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
-            openmic-${{ github.ref_name }}-linux-x86_64.tar.gz
-            openmic-${{ github.ref_name }}-linux-x86_64.tar.gz.sha256
-            openmic-${{ github.ref_name }}-linux-x86_64.tar.gz.sig
-          body_path: docs/releases/${{ github.ref_name }}.md
+          name: linux-package
+          path: openmic-${{ github.ref_name }}-linux-x86_64.tar.gz*
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: [windows-package, linux-package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-package"
+          merge-multiple: true
+          path: packages
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify complete signed packages against the updater key
+        run: |
+          python3 -m pip install --quiet cryptography
+          python3 scripts/verify_release.py packages "$GITHUB_REF_NAME"
+      - name: Stage, verify and publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if state=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            [[ "$state" == true ]] || { echo "Release is already public" >&2; exit 1; }
+          else
+            gh release create "$tag" --verify-tag --draft --title "$tag" --notes-file "docs/releases/$tag.md"
+          fi
+          gh release upload "$tag" packages/* --clobber
+          gh release download "$tag" --dir staged
+          python3 scripts/verify_release.py staged "$tag"
+          gh release edit "$tag" --draft=false

@@ -36,7 +36,7 @@ pub enum Source {
 
 /// PulseAudio's English description of a sink's monitor. Desktops translate
 /// it ("Monitor von …", "Moniteur de …"), so it is only a fallback.
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 fn monitor_name(output: &str) -> String {
     format!("Monitor of {output}")
 }
@@ -60,49 +60,27 @@ pub(crate) fn is_monitor_endpoint(name: &str, id: &str) -> bool {
     is_monitor_source(name) || is_backend_monitor(id)
 }
 
-/// The OpenMic cable's monitor is our own processed output. It is the right
-/// source only when that cable was the output the user asked to record.
-#[cfg(not(windows))]
-fn is_openmic_monitor(name: &str, id: &str) -> bool {
-    id == "openmic_cable.monitor"
-        || name == "Monitor of OpenMic Virtual Cable"
-        || name == "openmic_cable.monitor"
-}
-
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 struct Endpoint<'a> {
     name: &'a str,
     id: &'a str,
 }
 
-/// Prefer `{output id}.monitor`, then the English "Monitor of {name}", then
-/// any other monitor that is not the OpenMic cable.
-#[cfg(not(windows))]
-fn choose_monitor<'a>(
-    output_name: &str,
-    output_id: &str,
-    sources: &'a [Endpoint<'a>],
-) -> Option<&'a Endpoint<'a>> {
-    if !output_id.is_empty() {
-        let want = format!("{output_id}.monitor");
-        if let Some(source) = sources.iter().find(|source| source.id == want) {
-            return Some(source);
+/// Only a unique match can be recorded. A translated label cannot change
+/// the identity of a source whose backend id is available.
+#[cfg(any(not(windows), test))]
+fn choose_monitor(output_name: &str, output_id: &str, sources: &[Endpoint<'_>]) -> Option<usize> {
+    let want = format!("{output_id}.monitor");
+    let label = monitor_name(output_name);
+    let mut matches = sources.iter().enumerate().filter(|(_, source)| {
+        if !output_id.is_empty() && !source.id.is_empty() {
+            source.id == want
+        } else {
+            source.name == label
         }
-    }
-    let preferred = monitor_name(output_name);
-    let mut fallback = None;
-    for source in sources {
-        if source.name == preferred {
-            return Some(source);
-        }
-        if fallback.is_none()
-            && is_monitor_endpoint(source.name, source.id)
-            && !is_openmic_monitor(source.name, source.id)
-        {
-            fallback = Some(source);
-        }
-    }
-    fallback
+    });
+    let (first, _) = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 #[cfg(not(windows))]
@@ -117,41 +95,36 @@ fn monitor_input(host: &cpal::Host, output: &str) -> Result<cpal::Device> {
         host.default_output_device()
             .context("no default playback device")?
     } else {
-        host.output_devices()
+        let mut matches = host
+            .output_devices()
             .context("list playback devices")?
-            .find(|device| device.to_string() == output)
-            .with_context(|| format!("playback device '{output}' is not connected"))?
+            .filter(|device| device.to_string() == output);
+        let selected = matches
+            .next()
+            .with_context(|| format!("playback device '{output}' is not connected"))?;
+        if matches.next().is_some() {
+            bail!("multiple playback devices named '{output}' — choose a unique output");
+        }
+        selected
     };
     let output_name = output_device.to_string();
     let output_id = backend_id(&output_device);
-    let inputs: Vec<cpal::Device> = host
+    let mut inputs: Vec<cpal::Device> = host
         .input_devices()
         .context("list monitor sources")?
         .collect();
-    let (chosen_name, chosen_id) = {
-        let described: Vec<(String, String)> = inputs
-            .iter()
-            .map(|device| (device.to_string(), backend_id(device)))
-            .collect();
-        let endpoints: Vec<Endpoint> = described
-            .iter()
-            .map(|(name, id)| Endpoint { name, id })
-            .collect();
-        let Some(chosen) = choose_monitor(&output_name, &output_id, &endpoints) else {
-            bail!("no monitor source for '{output_name}'");
-        };
-        (chosen.name.to_owned(), chosen.id.to_owned())
-    };
-    inputs
-        .into_iter()
-        .find(|device| {
-            if chosen_id.is_empty() {
-                device.to_string() == chosen_name
-            } else {
-                backend_id(device) == chosen_id
-            }
-        })
-        .with_context(|| format!("monitor source '{chosen_name}' is not connected"))
+    let described: Vec<_> = inputs
+        .iter()
+        .map(|device| (device.to_string(), backend_id(device)))
+        .collect();
+    let endpoints: Vec<_> = described
+        .iter()
+        .map(|(name, id)| Endpoint { name, id })
+        .collect();
+    let index = choose_monitor(&output_name, &output_id, &endpoints).with_context(|| {
+        format!("no unique monitor for '{output_name}' — choose another output")
+    })?;
+    Ok(inputs.swap_remove(index))
 }
 
 /// Deduped input names, plus every display name that belongs to a monitor
@@ -312,7 +285,9 @@ impl Recorder {
         let bytes = recorder.bytes();
         let (release, wait) = crossbeam_channel::bounded(1);
         recorder.writer = Some(thread::spawn(move || {
-            let _ = wait.recv_timeout(Duration::from_secs(5));
+            // The test controls completion. Dropping its sender also releases
+            // the writer, even if rendering takes longer than expected.
+            let _ = wait.recv();
             Ok(bytes)
         }));
         (recorder, release)
@@ -812,8 +787,20 @@ impl Take {
         crate::decode::load_clip(&self.path)
     }
 
+    // Keep only the open handle while queued. On Unix the name is unlinked now.
+    // Windows marks it for deletion on last close, including process exit.
+    pub(crate) fn into_dictation(self) -> Result<File> {
+        let file = File::open(&self.path).context("open dictation recording")?;
+        fs::remove_file(&self.path).context("remove temporary dictation recording")?;
+        Ok(file)
+    }
+
     pub(crate) fn samples_cancellable(&self, cancel: &AtomicBool) -> Result<Vec<f32>> {
         crate::decode::load_clip_cancellable(&self.path, cancel)
+    }
+
+    pub fn fits_soundboard(&self) -> bool {
+        crate::decode::check_clip_size(self.frames as usize, self.sample_rate).is_ok()
     }
 
     pub fn duration(&self) -> Duration {
@@ -1518,13 +1505,43 @@ mod tests {
         }
     }
 
-    #[cfg(not(windows))]
     fn chosen(output: &str, output_id: &str, sources: &[(&str, &str)]) -> Option<String> {
         let endpoints: Vec<Endpoint> = sources
             .iter()
             .map(|(name, id)| Endpoint { name, id })
             .collect();
-        choose_monitor(output, output_id, &endpoints).map(|source| source.name.to_owned())
+        choose_monitor(output, output_id, &endpoints).map(|index| endpoints[index].name.to_owned())
+    }
+
+    #[test]
+    fn queued_dictation_is_readable_and_removed_when_closed() {
+        let take = Recorder::from_samples_for_test(&[0.125; 4800])
+            .finish()
+            .unwrap()
+            .unwrap();
+        let path = take.path.clone();
+        let file = take.into_dictation().unwrap();
+        let audio =
+            crate::decode::decode_file(file, Path::new("take.wav"), &AtomicBool::new(false))
+                .unwrap();
+        assert!(!audio.is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn computer_audio_requires_an_unambiguous_match() {
+        let speakers = [("Monitor of Speakers", "speakers.monitor")];
+        assert_eq!(chosen("Headset", "usb_headset", &speakers), None);
+        assert_eq!(chosen("Speakers", "other", &speakers), None);
+        assert_eq!(chosen("Speakers", "", &[speakers[0], speakers[0]]), None);
+        assert_eq!(
+            chosen("Speakers", "speakers", &[("Moniteur", "speakers.monitor")]).as_deref(),
+            Some("Moniteur")
+        );
+        assert_eq!(
+            chosen("Speakers", "", &speakers).as_deref(),
+            Some("Monitor of Speakers")
+        );
     }
 
     #[cfg(not(windows))]
@@ -1540,8 +1557,7 @@ mod tests {
         assert!(is_monitor_source("Monitor of Speakers"));
         assert!(!is_monitor_source("Speakers"));
         assert!(!is_monitor_source("Studio Monitor"));
-        assert!(is_openmic_monitor("Monitor of OpenMic Virtual Cable", ""));
-        assert!(!is_openmic_monitor("Monitor of Speakers", ""));
+
         assert_eq!(
             chosen("Headphones", "", &sources).as_deref(),
             Some("Monitor of Headphones"),
@@ -1549,8 +1565,8 @@ mod tests {
         );
         assert_eq!(
             chosen("Missing output", "", &sources).as_deref(),
-            Some("Monitor of Speakers"),
-            "fall back to the first monitor that isn't the OpenMic cable"
+            None,
+            "never capture an unrelated device"
         );
         assert_eq!(
             chosen(
@@ -1586,10 +1602,6 @@ mod tests {
         assert!(is_backend_monitor("alsa_output.pci.analog-stereo.monitor"));
         assert!(!is_backend_monitor("alsa_input.usb-mic"));
         assert!(!is_backend_monitor(".monitor"));
-        assert!(is_openmic_monitor(
-            "Monitor von OpenMic Virtual Cable",
-            "openmic_cable.monitor"
-        ));
         assert_eq!(
             chosen("Lautsprecher", "alsa_output.pci.analog-stereo", &sources).as_deref(),
             Some("Monitor von Lautsprecher"),
@@ -1607,8 +1619,8 @@ mod tests {
         );
         assert_eq!(
             chosen("Missing output", "", &sources).as_deref(),
-            Some("Monitor von Lautsprecher"),
-            "a missing output still avoids the OpenMic cable"
+            None,
+            "never capture an unrelated device"
         );
         assert_eq!(
             chosen(
@@ -1617,8 +1629,8 @@ mod tests {
                 &[("Monitor von Lautsprecher", "alsa_output.speakers.monitor")]
             )
             .as_deref(),
-            Some("Monitor von Lautsprecher"),
-            "an unmatched sink id falls back to another real monitor"
+            None,
+            "never capture an unrelated device"
         );
         assert_eq!(
             chosen(

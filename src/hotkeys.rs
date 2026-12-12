@@ -127,8 +127,7 @@ impl Hotkeys {
 
     /// Register exactly `bindings` (if they changed since the last call).
     /// Returns the shortcuts the system refused, usually because another app
-    /// already owns them. A Wayland portal refusal arrives later and is only
-    /// logged: the saved shortcut is left in place, same as Windows.
+    /// already owns them. Wayland results are reported asynchronously.
     pub fn set(&mut self, bindings: Vec<(String, Command)>) -> Vec<String> {
         if bindings == self.bindings {
             return Vec::new();
@@ -163,16 +162,53 @@ impl Hotkeys {
         }
     }
 
+    pub fn pending(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Backend::Portal(portal) = &self.backend {
+            return portal.pending();
+        }
+        false
+    }
+
+    pub fn any_refused(&self) -> bool {
+        self.bindings
+            .iter()
+            .any(|(text, action)| self.was_refused(text, action))
+    }
+
+    pub fn retry(&mut self, _ctx: &egui::Context, _commands: Sender<Command>) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Backend::Portal(portal) = &mut self.backend
+            && portal.stopped()
+        {
+            *portal = crate::portal_shortcuts::connect(_ctx, _commands)?
+                .context("Shortcut portal unavailable")?;
+        }
+        let bindings = std::mem::take(&mut self.bindings);
+        self.set(bindings);
+        Ok(())
+    }
+
     /// Whether the last registration attempted this exact binding but
     /// could not activate it. An edit not yet passed to `set` is pending.
     pub fn was_refused(&self, shortcut: &str, command: &Command) -> bool {
-        self.bindings
+        if !self
+            .bindings
             .iter()
             .any(|(text, action)| text == shortcut && action == command)
-            && match shortcut.parse::<HotKey>() {
-                Ok(key) => self.actions.lock().bindings.get(&key.id()) != Some(command),
-                Err(_) => true,
-            }
+        {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Backend::Portal(portal) = &self.backend
+            && portal.refused(command)
+        {
+            return true;
+        }
+        match shortcut.parse::<HotKey>() {
+            Ok(key) => self.actions.lock().bindings.get(&key.id()) != Some(command),
+            Err(_) => true,
+        }
     }
 }
 

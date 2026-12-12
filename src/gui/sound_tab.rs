@@ -87,6 +87,7 @@ fn add_clips_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         |ui| ui.add(egui::Button::new(RichText::new(label).color(Color32::BLACK)).fill(CYAN)),
     )
     .inner
+    .on_hover_text("Up to 10 minutes per clip (5 minutes at 192 kHz)")
 }
 
 impl App {
@@ -325,7 +326,11 @@ impl App {
                             "could not import {}: {error:#}",
                             path.display()
                         ));
-                        import.invalid.push(file_name(&path));
+                        let mut name = file_name(&path);
+                        if error.is::<crate::decode::ClipTooLong>() {
+                            name.push_str(&format!(" · {error}"));
+                        }
+                        import.invalid.push(name);
                     }
                 }
             }
@@ -706,6 +711,10 @@ impl App {
         let active = self.recorder.is_some();
         let finishing = self.recorder.as_ref().is_some_and(Recorder::is_stopping);
         let take_ready = self.take.is_some();
+        let partial = self
+            .take
+            .as_ref()
+            .is_some_and(|take| take.warning().is_some());
         let saving = self.recording_save.is_some();
         let outputs = self.outputs.clone();
         let computer_audio = computer_audio_available(&self.inputs, &self.monitor_inputs);
@@ -778,6 +787,8 @@ impl App {
                         "Recording"
                     } else if saving {
                         "Saving"
+                    } else if partial {
+                        "Partial take"
                     } else if take_ready {
                         "Take ready"
                     } else {
@@ -787,6 +798,8 @@ impl App {
                         CYAN
                     } else if active {
                         RED
+                    } else if partial {
+                        AMBER
                     } else {
                         VIOLET
                     },
@@ -892,6 +905,17 @@ impl App {
                         }
                     }
                 });
+                if matches!(self.record_source, Source::Computer) {
+                    let selected = self
+                        .recorder
+                        .as_ref()
+                        .map(Recorder::device_name)
+                        .or_else(|| self.take.as_ref().map(|take| take.device_name()))
+                        .unwrap_or(&self.record_output);
+                    if !selected.is_empty() {
+                        ui.add(egui::Label::new(format!("Recording source · {selected}")).wrap());
+                    }
+                }
                 ui.weak(match self.record_source {
                     Source::Microphone => "Records the raw mic, before OpenMic processing.",
                     Source::Computer => "Records everything playing through the selected output.",
@@ -984,7 +1008,9 @@ impl App {
                         |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.add_enabled_ui(!saving, |ui| {
-                                    let add_button = ui.button("Add to soundboard");
+                                    let fits = take.fits_soundboard();
+                                    let add_button = ui
+                                        .add_enabled(fits, egui::Button::new("Add to soundboard"));
                                     widgets::scroll_on_focus(&add_button);
                                     add = add_button.clicked();
                                     let save_button = ui.button("Save WAV…");
@@ -995,6 +1021,9 @@ impl App {
                                     discard = discard_button.clicked();
                                     if discard && discard_button.has_focus() {
                                         discard_focus = Some(discard_button.id);
+                                    }
+                                    if !fits {
+                                        ui.weak("Too long for a pad. Save the full WAV instead.");
                                     }
                                     take_controls.extend([
                                         add_button.id,
@@ -1482,11 +1511,21 @@ impl App {
             }
         }
         let playing = matches!(self.trim_preview, Some(Ok(_)));
-        ui.horizontal(|ui| {
-            let label = if playing { "Stop preview" } else { "Preview" };
+        ui.horizontal_wrapped(|ui| {
+            let label = if playing {
+                "Stop preview"
+            } else {
+                "Preview locally"
+            };
             let preview = ui
                 .add_enabled_ui(end.min(length) > start, |ui| {
-                    menu_control(ui, "preview", egui::Button::new(label))
+                    menu_control(
+                        ui,
+                        "preview",
+                        egui::Button::new(label)
+                            .fill(CYAN.gamma_multiply(0.15))
+                            .stroke(egui::Stroke::new(1.0, widgets::text_color(ui, CYAN))),
+                    )
                 })
                 .inner
                 .on_hover_text("Listen to this selection on your headphones or speakers");
@@ -1675,7 +1714,7 @@ impl App {
                                             )
                                         } else {
                                             (
-                                                "Clips mix directly into your virtual microphone.",
+                                                "Clips play through your processed output.",
                                                 ui.visuals().weak_text_color(),
                                             )
                                         };
@@ -1723,14 +1762,7 @@ impl App {
                                     .on_hover_text("Play clips through the monitor output selected on the Voice page. Monitor volume also applies.");
                                 if hear_clips.changed() {
                                     self.apply_live();
-                                    if self.settings.monitor_clips
-                                        && self
-                                            .engine
-                                            .as_ref()
-                                            .is_some_and(|engine| !engine.has_monitor())
-                                    {
-                                        self.restart_engine();
-                                    }
+                                    self.sync_monitor();
                                 }
                                 ui.add_space(8.0);
                                 let overlap = ui
@@ -2492,10 +2524,17 @@ fn clip_pad(
         ("Loading…".to_owned(), CYAN)
     } else if drop_here {
         ("Move here".to_owned(), AMBER)
-    } else if playing {
-        (format!("{format} · Playing"), GREEN)
-    } else if paused {
-        (format!("{format} · Paused"), AMBER)
+    } else if playing || paused {
+        let (label, color) = if playing {
+            ("Playing", GREEN)
+        } else {
+            ("Paused", AMBER)
+        };
+        let detail = match state.length {
+            Some(length) => format!("{label} · {}", clock_seconds(length)),
+            None => label.to_owned(),
+        };
+        (detail, color)
     } else if failed {
         ("Failed".to_owned(), RED)
     } else if let Some(hotkey) = state.hotkey {

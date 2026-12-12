@@ -334,22 +334,64 @@ struct Hook {
     generation: Arc<AtomicU64>,
     /// Bumped after each portal press or release. Tests wait on it.
     handled: Arc<AtomicU64>,
+    registration: Arc<parking_lot::Mutex<Registration>>,
 }
 
 enum Cmd {
-    Set(Vec<PortalBinding>),
+    Set(u64, Vec<PortalBinding>),
     Shutdown,
+}
+
+#[derive(Default)]
+struct Registration {
+    request: u64,
+    pending: bool,
+    active: HashSet<String>,
+}
+
+impl Registration {
+    fn begin(&mut self) -> u64 {
+        self.request += 1;
+        self.pending = true;
+        self.active.clear();
+        self.request
+    }
+
+    fn finish(&mut self, request: u64, bound: &HashMap<String, Command>) {
+        // A dialog may have stayed open while the user edited a second binding.
+        if self.request == request {
+            self.active = bound.keys().cloned().collect();
+            self.pending = false;
+        }
+    }
 }
 
 /// Portal session. Drop asks the worker to release held keys and close it.
 /// The worker is not joined: a desktop dialog must not freeze shutdown.
 pub(crate) struct PortalShortcuts {
     tx: UnboundedSender<Cmd>,
+    registration: Arc<parking_lot::Mutex<Registration>>,
 }
 
 impl PortalShortcuts {
+    pub fn pending(&self) -> bool {
+        !self.tx.is_closed() && self.registration.lock().pending
+    }
+
+    pub fn refused(&self, command: &Command) -> bool {
+        let state = self.registration.lock();
+        self.tx.is_closed()
+            || (!state.pending
+                && !shortcut_id(command).is_some_and(|id| state.active.contains(&id)))
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     pub(crate) fn replace(&self, bindings: Vec<PortalBinding>) {
-        if self.tx.unbounded_send(Cmd::Set(bindings)).is_err() {
+        let request = self.registration.lock().begin();
+        if self.tx.unbounded_send(Cmd::Set(request, bindings)).is_err() {
             logfile::warn(format_args!("Wayland global shortcuts are not running"));
         }
     }
@@ -363,12 +405,21 @@ impl Drop for PortalShortcuts {
 
 fn start(ctx: egui::Context, commands: Sender<Command>, hook: Hook) -> Result<PortalShortcuts> {
     let (tx, rx) = mpsc::unbounded();
+    let registration = Arc::clone(&hook.registration);
     let generation = Arc::clone(&hook.generation);
     let handled = Arc::clone(&hook.handled);
     std::thread::Builder::new()
         .name("openmic-shortcuts".into())
         .spawn(move || {
-            let result = pollster::block_on(serve(rx, commands, ctx, &generation, &handled, &hook));
+            let result = pollster::block_on(serve(
+                rx,
+                commands,
+                ctx.clone(),
+                &generation,
+                &handled,
+                &hook,
+            ));
+            ctx.request_repaint();
             if let Err(err) = result {
                 note(&hook, &err);
                 logfile::warn(format_args!("Wayland global shortcuts stopped: {err:#}"));
@@ -378,7 +429,7 @@ fn start(ctx: egui::Context, commands: Sender<Command>, hook: Hook) -> Result<Po
             }
         })
         .context("start Wayland global shortcuts")?;
-    Ok(PortalShortcuts { tx })
+    Ok(PortalShortcuts { tx, registration })
 }
 
 fn note(hook: &Hook, err: &impl std::fmt::Display) {
@@ -414,47 +465,68 @@ async fn serve(
         .await
         .context("listen for shortcut releases")?
         .fuse();
+    let mut changes = portal
+        .receive_shortcuts_changed()
+        .await
+        .context("listen for shortcut changes")?
+        .fuse();
+    let mut closed = futures_util::stream::pending::<()>().boxed().fuse();
     let mut incoming = incoming.fuse();
 
     let mut session: Option<Session<'_, GlobalShortcuts<'_>>> = None;
     let mut bound: HashMap<String, Command> = HashMap::new();
     let mut pressed: HashMap<String, Command> = HashMap::new();
     let mut desired: Vec<PortalBinding> = Vec::new();
-    let mut applied: Vec<PortalBinding> = Vec::new();
+    let mut request = 0;
 
     loop {
-        if desired != applied {
-            release_pressed(&mut pressed, &commands, &ctx);
-            close_session(&mut session).await;
-            bound.clear();
-            if desired.is_empty() {
-                applied.clear();
-            } else if let Err(err) = bind_session(&portal, &desired, &mut session, &mut bound).await
-            {
-                note(hook, &err);
-                logfile::warn(format_args!("Wayland shortcuts were not bound ({err:#})"));
-                // Mark the set applied so the next frame does not open the
-                // dialog again. A later edit, or the next launch, tries once more.
-                applied = desired.clone();
-                session = None;
-                bound.clear();
-            } else {
-                logfile::info(format_args!(
-                    "bound {} Wayland shortcut(s); the desktop may ask for confirmation once",
-                    desired.len()
-                ));
-                applied = desired.clone();
-            }
-            generation.fetch_add(1, Ordering::SeqCst);
-            continue;
-        }
-
         select! {
             cmd = incoming.next() => {
                 let Some(cmd) = cmd else { break };
                 match cmd {
-                    Cmd::Set(next) => desired = next,
+                    Cmd::Set(serial, next) => {
+                        request = serial;
+                        desired = next;
+                        release_pressed(&mut pressed, &commands, &ctx);
+                        closed = futures_util::stream::pending::<()>().boxed().fuse();
+                        close_session(&mut session).await;
+                        bound.clear();
+                        if !desired.is_empty() {
+                            match bind_session(&portal, &desired, &mut session, &mut bound).await {
+                                Err(err) => {
+                                    note(hook, &err);
+                                    logfile::warn(format_args!("Wayland shortcuts were not bound ({err:#})"));
+                                }
+                                Ok(()) => {
+                                    if let Some(active) = session.as_ref() {
+                                        closed = active.receive_closed().await?.boxed().fuse();
+                                    }
+                                    logfile::info(format_args!("bound {} Wayland shortcuts", bound.len()));
+                                }
+                            }
+                        }
+                        hook.registration.lock().finish(request, &bound);
+                        generation.fetch_add(1, Ordering::SeqCst);
+                        ctx.request_repaint();
+                    },
                     Cmd::Shutdown => break,
+                }
+            }
+            _ = closed.next() => {
+                release_pressed(&mut pressed, &commands, &ctx);
+                session = None;
+                bound.clear();
+                closed = futures_util::stream::pending::<()>().boxed().fuse();
+                hook.registration.lock().finish(request, &bound);
+                ctx.request_repaint();
+            }
+            change = changes.next() => {
+                let Some(change) = change else { break };
+                if same_session(session.as_ref(), change.session_handle().as_str()) {
+                    release_pressed(&mut pressed, &commands, &ctx);
+                    bound = granted_bindings(&desired, change.shortcuts());
+                    hook.registration.lock().finish(request, &bound);
+                    ctx.request_repaint();
                 }
             }
             event = activated.next() => {
@@ -528,15 +600,28 @@ async fn bind_session<'a>(
             return Err(err).context("shortcut bind was refused");
         }
     };
-    if response.shortcuts().is_empty() {
+    *bound = granted_bindings(desired, response.shortcuts());
+    if bound.is_empty() {
         let _ = opened.close().await;
         bail!("desktop returned no shortcuts");
     }
-    for binding in desired {
-        bound.insert(binding.id.clone(), binding.command.clone());
-    }
     *session = Some(opened);
     Ok(())
+}
+
+fn granted_bindings(
+    desired: &[PortalBinding],
+    granted: &[ashpd::desktop::global_shortcuts::Shortcut],
+) -> HashMap<String, Command> {
+    desired
+        .iter()
+        .filter(|b| {
+            granted
+                .iter()
+                .any(|g| g.id() == b.id && !g.trigger_description().trim().is_empty())
+        })
+        .map(|b| (b.id.clone(), b.command.clone()))
+        .collect()
 }
 
 fn on_activated(
@@ -711,6 +796,22 @@ mod tests {
             Some("Wayland"),
             Some("wayland")
         ));
+    }
+
+    #[test]
+    fn only_the_latest_grant_can_make_a_binding_live() {
+        let mut registration = Registration::default();
+        let stale = registration.begin();
+        let current = registration.begin();
+        let mute = HashMap::from([("mute".into(), Command::ToggleMute)]);
+        registration.finish(stale, &mute);
+        assert!(registration.pending && registration.active.is_empty());
+        registration.finish(current, &mute);
+        assert!(!registration.pending);
+        assert!(registration.active.contains("mute"));
+        assert!(!registration.active.contains("dictate"));
+        registration.finish(current, &HashMap::new());
+        assert!(registration.active.is_empty());
     }
 
     #[test]

@@ -254,7 +254,10 @@ fn db_grid(painter: &egui::Painter, rect: Rect, color: Color32) {
     let stroke = Stroke::new(1.0, color.gamma_multiply(0.16));
     for db in [-18.0, -40.0] {
         let y = level_y(rect, db);
-        painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], stroke);
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            stroke,
+        );
     }
 }
 
@@ -307,7 +310,8 @@ fn area_fill(
     }
     for i in 0..(n - 1) as u32 {
         let v = i * 2;
-        mesh.indices.extend_from_slice(&[v, v + 1, v + 2, v + 2, v + 1, v + 3]);
+        mesh.indices
+            .extend_from_slice(&[v, v + 1, v + 2, v + 2, v + 1, v + 3]);
     }
     painter.add(Shape::mesh(mesh));
 }
@@ -571,10 +575,16 @@ pub fn voice_rows(
             RED.gamma_multiply(0.12),
         );
         if live {
-            area_fill(p, r, frames, |f| level_y(r, f.input_db), CYAN.gamma_multiply(0.16));
+            area_fill(
+                p,
+                r,
+                frames,
+                |f| level_y(r, f.input_db),
+                CYAN.gamma_multiply(0.16),
+            );
             trace(p, r, frames, |f| level_y(r, f.input_db), CYAN);
         } else {
-            idle(p, r, "Start OpenMic to see your voice live", weak);
+            idle(p, r, "Start to see your mic", weak);
         }
     });
     changed.settings |= drag_by(&input.picture, &mut s.input_gain_db, 0.25, INPUT_GAIN_RANGE)
@@ -649,12 +659,7 @@ pub fn voice_rows(
             );
             trace(p, r, frames, |f| level_y(r, f.output_db), GREEN);
         } else {
-            idle(
-                p,
-                r,
-                "blue: what comes in · green: what Discord hears",
-                weak,
-            );
+            idle(p, r, "Blue input · green output", weak);
         }
     });
     if input.switched {
@@ -680,12 +685,12 @@ pub fn voice_rows(
     changed.settings |= drag_by(&input.picture, &mut s.strength, 0.005, 0.0..=1.0)
         | value_control(ui, &row, &input, &mut s.strength, 0.01, 0.0..=1.0, 1.0);
 
-    // ---- Only my voice (voice gate) -------------------------------------
+    // ---- Speech gate (voice gate) -------------------------------------
     let row = Row {
         id: "voice",
         on: Some(s.voice_gate),
-        title: "Only my voice",
-        explain: "Silent when you're not talking",
+        title: "Speech gate",
+        explain: "Opens for any speech",
         value: format!("{:.0}%", s.voice_threshold * 100.0),
         unit: "%",
         value_link: None,
@@ -782,12 +787,12 @@ pub fn voice_rows(
         -50.0,
     );
 
-    // ---- To Discord --------------------------------------------------------
+    // ---- Mic output --------------------------------------------------------
     let row = Row {
         id: "out",
         on: None,
-        title: "To Discord",
-        explain: "How loud Discord hears you",
+        title: "Mic output",
+        explain: "Level before soundboard",
         value: format!("{:+.1} dB", s.output_gain_db),
         unit: "dB",
         value_link: None,
@@ -801,10 +806,16 @@ pub fn voice_rows(
             RED.gamma_multiply(0.12),
         );
         if live {
-            area_fill(p, r, frames, |f| level_y(r, f.output_db), GREEN.gamma_multiply(0.16));
+            area_fill(
+                p,
+                r,
+                frames,
+                |f| level_y(r, f.output_db),
+                GREEN.gamma_multiply(0.16),
+            );
             trace(p, r, frames, |f| level_y(r, f.output_db), GREEN);
         } else {
-            idle(p, r, "what Discord hears, after everything above", weak);
+            idle(p, r, "Processed mic level", weak);
         }
     });
     changed.settings |= drag_by(
@@ -827,7 +838,7 @@ pub fn voice_rows(
         id: "monitor",
         on: Some(s.monitor),
         title: "Hear yourself",
-        explain: "What Discord hears, in your headphones",
+        explain: "Processed mic in your headphones",
         value: format!("{:.0}%", s.monitor_volume * 100.0),
         unit: "%",
         value_link: None,
@@ -844,7 +855,14 @@ pub fn voice_rows(
             CYAN,
         );
         if volume > 0.0 {
-            p.circle_filled(Pos2::new(fill_right.clamp(bar.left() + 5.0, bar.right() - 5.0), bar.center().y), 5.0, Color32::WHITE);
+            p.circle_filled(
+                Pos2::new(
+                    fill_right.clamp(bar.left() + 5.0, bar.right() - 5.0),
+                    bar.center().y,
+                ),
+                5.0,
+                Color32::WHITE,
+            );
         }
     });
     if toggle(input.switched, &mut s.monitor) {
@@ -1103,7 +1121,7 @@ mod tests {
             for label in [
                 "Remove rumble",
                 "Remove noise",
-                "Only my voice",
+                "Speech gate",
                 "Quiet cut-off",
                 "Hear yourself",
             ] {
@@ -1188,7 +1206,7 @@ mod tests {
                                 };
                                 expected.strength > 0.0
                             }
-                            "Only my voice" => {
+                            "Speech gate" => {
                                 expected.voice_gate = !expected.voice_gate;
                                 expected.voice_gate
                             }
@@ -1290,7 +1308,7 @@ mod tests {
                 ("mic", "Your mic", 0.0, 1.0, 1.0, INPUT_GAIN_RANGE),
                 ("rumble", "Remove rumble", 100.0, 102.0, 1.0, HIGHPASS_RANGE),
                 ("noise", "Remove noise", 0.6, 0.62, 100.0, 0.0..=1.0),
-                ("voice", "Only my voice", 0.5, 0.52, 100.0, VOICE_RANGE),
+                ("voice", "Speech gate", 0.5, 0.52, 100.0, VOICE_RANGE),
                 (
                     "level",
                     "Quiet cut-off",
@@ -1299,7 +1317,7 @@ mod tests {
                     1.0,
                     GATE_THRESHOLD_RANGE,
                 ),
-                ("out", "To Discord", 0.0, 1.0, 1.0, OUTPUT_GAIN_RANGE),
+                ("out", "Mic output", 0.0, 1.0, 1.0, OUTPUT_GAIN_RANGE),
                 ("monitor", "Hear yourself", 0.5, 0.52, 100.0, 0.0..=1.0),
             ] {
                 let ctx = egui::Context::default();
@@ -1532,7 +1550,7 @@ mod tests {
             ("mic", "Your mic", 3.37, 1.0, 0.5, INPUT_GAIN_RANGE),
             ("rumble", "Remove rumble", 137.25, 1.0, 1.0, HIGHPASS_RANGE),
             ("noise", "Remove noise", 0.61347, 100.0, 0.01, 0.0..=1.0),
-            ("voice", "Only my voice", 0.61347, 100.0, 0.01, VOICE_RANGE),
+            ("voice", "Speech gate", 0.61347, 100.0, 0.01, VOICE_RANGE),
             (
                 "level",
                 "Quiet cut-off",
@@ -1541,7 +1559,7 @@ mod tests {
                 1.0,
                 GATE_THRESHOLD_RANGE,
             ),
-            ("out", "To Discord", -2.33, 1.0, 0.5, OUTPUT_GAIN_RANGE),
+            ("out", "Mic output", -2.33, 1.0, 0.5, OUTPUT_GAIN_RANGE),
             ("monitor", "Hear yourself", 0.43561, 100.0, 0.01, 0.0..=1.0),
         ] {
             let ctx = egui::Context::default();
@@ -1719,9 +1737,9 @@ mod tests {
                 "Your mic",
                 "Remove rumble",
                 "Remove noise",
-                "Only my voice",
+                "Speech gate",
                 "Quiet cut-off",
-                "To Discord",
+                "Mic output",
                 "Hear yourself"
             ]
             .into_iter()
@@ -1942,9 +1960,9 @@ mod tests {
             "Your mic",
             "Remove rumble",
             "Remove noise",
-            "Only my voice",
+            "Speech gate",
             "Quiet cut-off",
-            "To Discord",
+            "Mic output",
             "Hear yourself",
         ] {
             assert!(texts.iter().any(|t| t == title), "{title} row missing");

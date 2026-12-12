@@ -1,6 +1,63 @@
 //! Streaming cubic-interpolation rate converter (48 kHz DSP core <-> native
 //! device rates), with a fine rate trim for clock-drift correction.
 
+/// Linear-phase low-pass before decimation. The transition band ends near
+/// the destination Nyquist frequency. Store one half of the symmetric FIR.
+pub(crate) struct LowPass {
+    weights: Vec<f32>,
+    history: Vec<f32>,
+    next: usize,
+    primed: bool,
+}
+
+impl LowPass {
+    pub(crate) fn new(from: u32, to: u32) -> Option<Self> {
+        if from <= to || to == 0 {
+            return None;
+        }
+        let ratio = f64::from(to) / f64::from(from);
+        let radius = ((40.0 / ratio).ceil() as usize).min(320);
+        let cutoff = 0.91 * ratio;
+        let mut weights = vec![cutoff];
+        for i in 1..=radius {
+            let x = std::f64::consts::PI * i as f64;
+            let w = x / radius as f64;
+            let window = 0.42 + 0.5 * w.cos() + 0.08 * (2.0 * w).cos();
+            weights.push(window * (cutoff * x).sin() / x);
+        }
+        let sum = weights[0] + 2.0 * weights[1..].iter().sum::<f64>();
+        Some(Self {
+            weights: weights.into_iter().map(|v| (v / sum) as f32).collect(),
+            history: vec![0.; (2 * radius + 1) * 2],
+            next: 0,
+            primed: false,
+        })
+    }
+
+    pub(crate) fn delay(&self) -> usize {
+        self.weights.len() - 1
+    }
+
+    // Mirror the ring so both halves of the convolution are contiguous.
+    pub(crate) fn sample(&mut self, input: f32) -> f32 {
+        if !self.primed {
+            self.history.fill(input);
+            self.primed = true;
+        }
+        let len = self.history.len() / 2;
+        self.history[self.next] = input;
+        self.history[self.next + len] = input;
+        self.next = (self.next + 1) % len;
+        let samples = &self.history[self.next..self.next + len];
+        let mid = self.delay();
+        let mut sum = samples[mid] * self.weights[0];
+        for (i, k) in self.weights[1..].iter().enumerate() {
+            sum += (samples[mid - 1 - i] + samples[mid + 1 + i]) * k;
+        }
+        sum
+    }
+}
+
 /// Initial ring buffer capacity (power of two); grows up to [`MAX_CAPACITY`] on demand.
 const INITIAL_CAPACITY: usize = 2048;
 /// Hard ceiling on buffered source samples (power of two, ~1.36 s at 48 kHz).
@@ -12,6 +69,7 @@ const MAX_CAPACITY: usize = 65_536;
 pub struct Resampler {
     from: u32,
     to: u32,
+    lowpass: Option<LowPass>,
     /// Copy samples straight through: equal rates and no drift trim.
     passthrough: bool,
     /// Multiplies the read step; >1 consumes source faster (fewer output
@@ -45,6 +103,7 @@ impl Resampler {
             from,
             to,
             passthrough,
+            lowpass: LowPass::new(from, to),
             trim: 1.0,
             buf: vec![0.0; INITIAL_CAPACITY],
             head: 0,
@@ -111,6 +170,13 @@ impl Resampler {
         };
         let mask = cap - 1;
         let write = self.tail & mask;
+        if let Some(filter) = &mut self.lowpass {
+            for (i, &v) in samples.iter().enumerate() {
+                self.buf[(write + i) & mask] = filter.sample(v);
+            }
+            self.tail += samples.len();
+            return;
+        }
         let first = samples.len().min(cap - write);
         self.buf[write..write + first].copy_from_slice(&samples[..first]);
         if first < samples.len() {
@@ -213,6 +279,35 @@ mod tests {
             total += n;
         }
         assert!(total >= 2300, "upsampled only {total} of 2400 expected");
+    }
+
+    #[test]
+    fn downsampling_filters_aliases_across_chunks() {
+        for (from, to, hz) in [(96000, 48000, 42000.), (48000, 44100, 23000.)] {
+            for (frequency, pass) in [(hz, false), (1000., true)] {
+                let mut r = Resampler::new(from, to);
+                let input: Vec<_> = (0..9600)
+                    .map(|i| {
+                        (std::f64::consts::TAU * frequency * i as f64 / f64::from(from)).sin()
+                            as f32
+                    })
+                    .collect();
+                for chunk in input.chunks(337) {
+                    r.push(chunk);
+                }
+                let mut out = vec![0.; 9600];
+                let n = r.pull(&mut out);
+                let peak = out[200..n].iter().copied().map(f32::abs).fold(0., f32::max);
+                assert!(
+                    if pass {
+                        (0.98..1.02).contains(&peak)
+                    } else {
+                        peak < 0.002
+                    },
+                    "{from} {frequency} Hz: {peak}"
+                );
+            }
+        }
     }
 
     #[test]

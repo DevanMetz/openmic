@@ -56,6 +56,7 @@ pub struct ScopeFrame {
 /// Live meters and voice probability for the GUI (f32 bit patterns).
 #[derive(Default)]
 pub struct Stats {
+    mic_peak: AtomicU32,
     out_peak: AtomicU32,
     prob: AtomicU32,
     model: AtomicU32,
@@ -72,6 +73,7 @@ fn get_f32(atomic: &AtomicU32) -> f32 {
 
 #[derive(Clone, Copy)]
 pub struct StatsSnapshot {
+    pub mic_peak: f32,
     pub out_peak: f32,
     pub prob: f32,
     pub model: ModelState,
@@ -253,6 +255,7 @@ pub fn is_transient(e: &cpal::Error) -> bool {
 struct Reports {
     /// A device went away or its stream died; restarting may recover.
     lost: Mutex<Option<String>>,
+    monitor_lost: Mutex<Option<String>>,
     /// Transient glitches (buffer underruns, priority refused); the streams
     /// keep running.
     warn: Mutex<Option<String>>,
@@ -269,6 +272,8 @@ impl Reports {
         move |e: cpal::Error| {
             let slot = if is_transient(&e) {
                 &reports.warn
+            } else if what == "monitor" {
+                &reports.monitor_lost
             } else {
                 &reports.lost
             };
@@ -604,7 +609,8 @@ pub struct Engine {
     mixer: Arc<Mutex<Mixer>>,
     stats: Arc<Stats>,
     reports: Arc<Reports>,
-    has_monitor: bool,
+    monitor_stream: Option<(String, Stream)>,
+    monitor_output: Arc<Mutex<Option<Output>>>,
 }
 
 impl Engine {
@@ -619,7 +625,8 @@ impl Engine {
             mixer: Arc::default(),
             stats: Arc::default(),
             reports: Arc::default(),
-            has_monitor: false,
+            monitor_stream: None,
+            monitor_output: Arc::default(),
         }
     }
 
@@ -629,9 +636,6 @@ impl Engine {
     /// arbitrary formats) and the DSP core runs at 48 kHz mono, with
     /// streaming rate conversion on both sides.
     pub fn start(mic: &str, out: &str, monitor: Option<&str>, params: Params) -> Result<Self> {
-        if monitor == Some(out) {
-            return Err(anyhow!("monitor output must differ from processed output"));
-        }
         let host = cpal::default_host();
         let reports = Arc::new(Reports::default());
 
@@ -661,10 +665,7 @@ impl Engine {
         .with_context(|| format!("open microphone '{mic}'"))?;
 
         let output = open_output(&host, out, "output", &reports)?;
-        let monitor = monitor
-            .map(|name| open_output(&host, name, "monitor", &reports))
-            .transpose()?;
-
+        let monitor_output = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::default());
         let mixer = Arc::new(Mutex::new(Mixer::default()));
@@ -678,9 +679,7 @@ impl Engine {
             let reports = Arc::clone(&reports);
             let mic_rate = mic_stream_cfg.sample_rate;
             let out = Output::new(Arc::clone(&output.queue), output.rate);
-            let mon = monitor
-                .as_ref()
-                .map(|m| Output::new(Arc::clone(&m.queue), m.rate));
+            let mon = Arc::clone(&monitor_output);
             thread::Builder::new()
                 .name("openmic-dsp".into())
                 .spawn(move || {
@@ -708,7 +707,7 @@ impl Engine {
                         });
                     }
                     if let Err(e) = process_loop(
-                        &stop, &mic_q, mic_rate, out, mon, &stats, &mixer, &params, &reports.warn,
+                        &stop, &mic_q, mic_rate, out, Some(&mon), &stats, &mixer, &params, &reports.warn,
                     ) {
                         *reports.fatal.lock() = Some(format!("{e:#}"));
                     }
@@ -716,12 +715,10 @@ impl Engine {
                 .context("spawn processing thread")?
         };
 
-        let has_monitor = monitor.is_some();
-        let mut streams = vec![input, output.stream];
-        streams.extend(monitor.map(|m| m.stream));
+        let streams = vec![input, output.stream];
         // Own the worker before starting any streams. If play() fails, Drop
         // signals and joins it instead of leaving a detached processing loop.
-        let engine = Self {
+        let mut engine = Self {
             streams,
             worker: Some(worker),
             stop,
@@ -729,11 +726,13 @@ impl Engine {
             mixer,
             stats,
             reports,
-            has_monitor,
+            monitor_stream: None,
+            monitor_output,
         };
         for stream in &engine.streams {
             stream.play().context("start audio stream")?;
         }
+        engine.set_monitor(monitor, out);
         Ok(engine)
     }
 
@@ -743,7 +742,47 @@ impl Engine {
 
     /// Whether a headphone monitor stream was opened.
     pub fn has_monitor(&self) -> bool {
-        self.has_monitor
+        self.monitor_stream.is_some()
+    }
+
+    // Monitor devices are optional. Neither starting nor replacing one should
+    // interrupt the mic, call output or mixer. All device I/O stays off DSP.
+    pub fn set_monitor(&mut self, name: Option<&str>, out: &str) {
+        if name == self.monitor_stream.as_ref().map(|(name, _)| name.as_str()) {
+            return;
+        }
+        self.monitor_stream = None;
+        *self.monitor_output.lock() = None;
+        self.reports.monitor_lost.lock().take();
+        let Some(name) = name else {
+            return;
+        };
+        let opened = (|| -> Result<OpenOutput> {
+            if name == out {
+                return Err(anyhow!(
+                    "choose a monitor different from the processed output"
+                ));
+            }
+            let monitor = open_output(&cpal::default_host(), name, "monitor", &self.reports)?;
+            monitor.stream.play().context("start monitor stream")?;
+            Ok(monitor)
+        })();
+        match opened {
+            Ok(monitor) => {
+                let output = Output::new(monitor.queue, monitor.rate);
+                *self.monitor_output.lock() = Some(output);
+                self.monitor_stream = Some((name.to_owned(), monitor.stream));
+            }
+            Err(e) => *self.reports.warn.lock() = Some(format!("Monitor unavailable: {e:#}")),
+        }
+    }
+
+    pub fn poll_monitor(&mut self) {
+        let lost = self.reports.monitor_lost.lock().take();
+        if let Some(error) = lost {
+            self.set_monitor(None, "");
+            *self.reports.warn.lock() = Some(error);
+        }
     }
 
     /// Start a clip; see [`Mixer::play`].
@@ -801,6 +840,7 @@ impl Engine {
 
     pub fn stats(&self) -> StatsSnapshot {
         StatsSnapshot {
+            mic_peak: get_f32(&self.stats.mic_peak),
             out_peak: get_f32(&self.stats.out_peak),
             prob: get_f32(&self.stats.prob),
             model: ModelState::from_u32(self.stats.model.load(Ordering::Relaxed)),
@@ -868,7 +908,7 @@ fn process_loop(
     mic_q: &ArrayQueue<f32>,
     mic_rate: u32,
     mut out: Output,
-    mut mon: Option<Output>,
+    mon: Option<&Mutex<Option<Output>>>,
     stats: &Stats,
     mixer: &Mutex<Mixer>,
     params: &ArcSwap<Params>,
@@ -935,6 +975,7 @@ fn process_loop(
             }
             history.push_back(frame);
         }
+        set_f32(&stats.mic_peak, peak(&z));
         let mut monitor_mix = if p.monitor_on { z } else { [0.0; FRAME] };
         mixer.lock().mix_with_monitor(
             &mut z,
@@ -948,7 +989,10 @@ fn process_loop(
         set_f32(&stats.out_peak, peak(&z));
 
         out.send(&z, &mut scratch);
-        if let Some(mon) = mon.as_mut().filter(|_| p.monitor_on || p.monitor_clips) {
+        if (p.monitor_on || p.monitor_clips)
+            && let Some(mut slot) = mon.and_then(Mutex::try_lock)
+            && let Some(mon) = slot.as_mut()
+        {
             let gained =
                 monitor_mix.map(|s| (s.clamp(-1.0, 1.0) * p.monitor_gain).clamp(-1.0, 1.0));
             mon.send(&gained, &mut scratch);
@@ -983,6 +1027,62 @@ fn rms_db(samples: impl ExactSizeIterator<Item = f32>) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_activity_is_not_mic_activity() {
+        let engine = Engine::for_test();
+        let mic_q = ArrayQueue::new(32768);
+        let stop = AtomicBool::new(false);
+        let warn = Mutex::new(None);
+        engine.play_sound(Clip::new(45, Arc::new(vec![0.25; 48000]), 1.0), false);
+        for _ in 0..5 * FRAME {
+            mic_q.push(0.0).unwrap();
+        }
+        let out = Output::new(Arc::new(OutQueue::new(SR)), SR);
+        let params = ArcSwap::from_pointee(Params {
+            model: crate::dsp::Model::Rnnoise,
+            ..Default::default()
+        });
+        thread::scope(|s| {
+            let handle = s.spawn(|| {
+                process_loop(
+                    &stop,
+                    &mic_q,
+                    SR,
+                    out,
+                    None,
+                    &engine.stats,
+                    &engine.mixer,
+                    &params,
+                    &warn,
+                )
+            });
+            let start = std::time::Instant::now();
+            while engine.stats().out_peak == 0.0 && start.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            stop.store(true, Ordering::Relaxed);
+            handle.thread().unpark();
+            handle.join().unwrap().unwrap();
+        });
+        assert_eq!(engine.stats().mic_peak, 0.0);
+        assert_eq!(engine.stats().out_peak, 0.25);
+    }
+
+    #[test]
+    fn losing_a_monitor_does_not_stop_the_main_route() {
+        let mut engine = Engine::for_test();
+        engine.reports.stream_error("monitor")(cpal::Error::with_message(
+            cpal::ErrorKind::DeviceNotAvailable,
+            "monitor gone",
+        ));
+        engine.poll_monitor();
+        assert!(engine.take_lost().is_none());
+        assert!(engine.take_warning().unwrap().contains("monitor"));
+        engine.set_monitor(Some("call"), "call");
+        assert!(!engine.has_monitor());
+        assert!(engine.take_warning().unwrap().contains("different"));
+    }
 
     #[test]
     fn invalid_device_samples_do_not_poison_later_microphone_audio() {

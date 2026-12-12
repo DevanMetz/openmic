@@ -1,7 +1,7 @@
 //! Speech to text: transcribe a take from the microphone with Whisper
-//! (candle, pure Rust, on the CPU) and type the words into whichever app has
-//! the keyboard focus. Models are downloaded once, on request, and then run
-//! entirely on this PC.
+//! (candle, pure Rust, on the CPU). Keep the transcript available to copy.
+//! Capture the intended destination when recording stops, before enqueueing.
+//! Wayland cannot verify the focused window, so typing there is opt-in.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -18,6 +18,7 @@ use candle_nn::VarBuilder;
 use candle_transformers::models::whisper::{self as m, Config, model::Whisper};
 use crossbeam_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
 };
@@ -26,16 +27,80 @@ use crate::config;
 use crate::dsp;
 use crate::record::Take;
 
-/// The Dictation page's one-line description of where the words go.
-///
-/// Wayland cannot take the keystrokes; the status line says so when a take
-/// finishes, and the transcript stays on the page to copy.
 pub fn entry_hint() -> &'static str {
-    if cfg!(any(windows, target_os = "linux")) {
-        "Your words are typed into the app you're using. Set your Shortcut above."
-    } else {
-        "Your words appear below to copy into the app you're using. Set your Shortcut above."
+    #[cfg(target_os = "linux")]
+    if crate::wayland_type::is_wayland() {
+        return "Wayland defaults to Copy. Automatic typing requires desktop permission.";
     }
+    "Typing stops if the destination changes. You can always copy the transcript."
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    #[default]
+    Copy,
+    Focus(usize, usize),
+    #[cfg(target_os = "linux")]
+    Wayland,
+}
+
+impl Delivery {
+    pub fn capture(settings: &config::Settings) -> Self {
+        if settings.dictation_copy_only {
+            return Self::Copy;
+        }
+        #[cfg(target_os = "linux")]
+        if crate::wayland_type::is_wayland() {
+            return if settings.allow_wayland_typing {
+                Self::Wayland
+            } else {
+                Self::Copy
+            };
+        }
+        focused_target().unwrap_or(Self::Copy)
+    }
+
+    fn verify(self, current: Option<Self>) -> Result<()> {
+        if !matches!(self, Self::Focus(..)) || current != Some(self) {
+            bail!("The destination changed");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn focused_target() -> Option<Delivery> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
+    };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the structures live for both calls. Window handles are compared
+    // as opaque identities and are never dereferenced.
+    unsafe {
+        GetGUIThreadInfo(0, &mut info).ok()?;
+        let mut pid = 0;
+        let tid = GetWindowThreadProcessId(info.hwndFocus, Some(&mut pid));
+        if tid == 0 || pid == std::process::id() || info.hwndActive.0.is_null() {
+            return None;
+        }
+        Some(Delivery::Focus(
+            info.hwndActive.0 as usize,
+            info.hwndFocus.0 as usize,
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn focused_target() -> Option<Delivery> {
+    crate::x11_type::focused_window().map(|id| Delivery::Focus(id as usize, 0))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn focused_target() -> Option<Delivery> {
+    None
 }
 
 /// A Whisper checkpoint from Hugging Face, pinned to a revision.
@@ -133,11 +198,119 @@ impl SpeechModel {
             .join(self.repo().0)
     }
 
-    /// All of the model's files are on disk.
+    // Sizes and SHA-256 for config, tokenizer and weights at the exact repo()
+    // revisions above. Only metadata is checked on the GUI thread.
+    fn manifest(self) -> [(u64, &'static str); 3] {
+        match self {
+            Self::TinyEn => [
+                (
+                    1937,
+                    "b5366317df280f79e6cc366f259f379674f81a8721d458acf2e00680ccb10b1d",
+                ),
+                (
+                    2405679,
+                    "5eb60cec1e77aeeb6869a2bb5a8e01a84c3fe5d072d75369343021fe6f5310d0",
+                ),
+                (
+                    151060136,
+                    "db59695928ded6043adaef491a53ef4e12da9611184d77c53baa691a60b958ad",
+                ),
+            ],
+            Self::BaseEn => [
+                (
+                    1937,
+                    "160c1df40a60d4ef5a6014d536fd845c33aabfd1f318458ac7f87cfe91ebbe76",
+                ),
+                (
+                    2405679,
+                    "5eb60cec1e77aeeb6869a2bb5a8e01a84c3fe5d072d75369343021fe6f5310d0",
+                ),
+                (
+                    290401888,
+                    "d4dd5542fd6a1d35639e21384238f3bfe6c557c849d392b5905d33ee29e71db5",
+                ),
+            ],
+            Self::SmallEn => [
+                (
+                    1943,
+                    "3441094addfb2a31ef62ea117e95bd6e437bbad8e93d3697fe420a4a6d3603a5",
+                ),
+                (
+                    2405679,
+                    "5eb60cec1e77aeeb6869a2bb5a8e01a84c3fe5d072d75369343021fe6f5310d0",
+                ),
+                (
+                    966992008,
+                    "6014ac49b506df900f66f4aca6b0801eed7245594ace97bcaf73e0ae5b863066",
+                ),
+            ],
+            Self::Base => [
+                (
+                    1983,
+                    "a153c53883a6799b6f056b4a8d1a515c9926d03994682ba88a7616618d7da0c1",
+                ),
+                (
+                    2480466,
+                    "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566",
+                ),
+                (
+                    290403936,
+                    "07cadb9f25677c8d50df603e66a98fbd842cce45047139baeb16e6219a1e807b",
+                ),
+            ],
+            Self::Small => [
+                (
+                    1967,
+                    "e6a2b489da1b5aed65a8eb8d1e7466fa867ad5643a8bc138ba708bd56b2875c4",
+                ),
+                (
+                    2480466,
+                    "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566",
+                ),
+                (
+                    966995080,
+                    "1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b",
+                ),
+            ],
+        }
+    }
+
+    pub fn needs_repair(self) -> bool {
+        let dir = self.dir();
+        MODEL_FILES.iter().any(|name| dir.join(name).is_file()) && !self.is_downloaded()
+    }
+
     pub fn is_downloaded(self) -> bool {
-        MODEL_FILES
-            .iter()
-            .all(|name| self.dir().join(name).is_file())
+        let dir = self.dir();
+        #[cfg(test)]
+        if MODEL_DIRECTORY_FOR_TEST.with(|root| root.borrow().is_some())
+            && MODEL_FILES.iter().all(|name| {
+                fs::metadata(dir.join(name))
+                    .is_ok_and(|s| s.len() == b"isolated UI model fixture".len() as u64)
+                    && fs::read(dir.join(name)).is_ok_and(|v| v == b"isolated UI model fixture")
+            })
+        {
+            return true;
+        }
+        !dir.join(".needs-repair").exists()
+            && MODEL_FILES
+                .into_iter()
+                .zip(self.manifest())
+                .all(|(name, (size, _))| {
+                    fs::metadata(dir.join(name))
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == size)
+                })
+    }
+
+    fn verify(self, cancel: &AtomicBool) -> Result<()> {
+        let dir = self.dir();
+        for (name, (size, digest)) in MODEL_FILES.into_iter().zip(self.manifest()) {
+            if !valid_model_file(&dir.join(name), size, digest, cancel)? {
+                let _ = fs::write(dir.join(".needs-repair"), name);
+                bail!("Model file {name} needs repair. Choose Repair in Dictation.");
+            }
+        }
+        Ok(())
     }
 
     /// Delete the downloaded files.
@@ -157,6 +330,24 @@ fn remove_model_files(dir: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("remove {}", dir.display())),
     }
+}
+
+fn valid_model_file(path: &Path, size: u64, digest: &str, cancel: &AtomicBool) -> Result<bool> {
+    if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size) {
+        return Ok(false);
+    }
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut chunk = vec![0u8; 1 << 16];
+    loop {
+        check_download_cancelled(cancel)?;
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&chunk[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()) == digest)
 }
 
 const MODEL_FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];
@@ -179,6 +370,7 @@ pub enum Event {
         text: String,
         typing_error: Option<String>,
     },
+    ReadyToCopy(String),
     TranscriptionCancelled,
     /// The take held no speech.
     Nothing,
@@ -187,7 +379,8 @@ pub enum Event {
 
 struct Job {
     model: SpeechModel,
-    take: Take,
+    take: File,
+    destination: Delivery,
     cancel: Arc<AtomicBool>,
 }
 
@@ -377,7 +570,20 @@ impl Dictation {
     }
 
     /// Transcribe `take` and type the words into the focused app.
+    #[cfg(test)]
     pub fn transcribe(&mut self, model: SpeechModel, take: Take) {
+        self.enqueue(model, take, Delivery::Copy);
+    }
+
+    pub fn enqueue(&mut self, model: SpeechModel, take: Take, destination: Delivery) {
+        let take = match take.into_dictation() {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = self.events.0.send(Event::Failed(format!("{error:#}")));
+                (self.wake)();
+                return;
+            }
+        };
         self.reap_worker();
         if self.transcription_cancel.load(Ordering::Relaxed) {
             self.transcription_cancel = Arc::default();
@@ -413,6 +619,7 @@ impl Dictation {
             .send(Job {
                 model,
                 take,
+                destination,
                 cancel,
             })
             .is_err()
@@ -462,13 +669,13 @@ fn transcribe_loop(
     for Job {
         model,
         take,
+        destination,
         cancel,
     } in queue.iter()
     {
         let result = (|| -> Result<String> {
             check_transcription_cancelled(&cancel)?;
-            let samples = take.samples_cancellable(&cancel)?;
-            drop(take); // deletes the temporary file
+            let samples = crate::decode::decode_file(take, Path::new("dictation.wav"), &cancel)?;
             let audio = decimate(&samples, &cancel)?;
             drop(samples); // free the 48 kHz copy before loading or running Whisper
             if (audio.len() as f32) < MIN_SECONDS * m::SAMPLE_RATE as f32 {
@@ -477,12 +684,24 @@ fn transcribe_loop(
             if loaded.as_ref().is_none_or(|(which, _)| *which != model) {
                 check_transcription_cancelled(&cancel)?;
                 loaded = None; // free the old model before loading the new one
+                model.verify(&cancel)?;
                 loaded = Some((model, Transcriber::load(model)?));
             }
             let (_, transcriber) = loaded.as_mut().context("model not loaded")?;
             transcriber.transcribe(&audio, &cancel)
         })();
-        let event = transcription_event(result, &cancel, type_text);
+        let event = match result {
+            Ok(text)
+                if destination == Delivery::Copy
+                    && !text.is_empty()
+                    && !cancel.load(Ordering::Relaxed) =>
+            {
+                Event::ReadyToCopy(text)
+            }
+            result => transcription_event(result, &cancel, |text, cancel| {
+                type_text(text, cancel, destination)
+            }),
+        };
         pending.fetch_sub(1, Ordering::Relaxed);
         let _ = events.send(event);
         wake();
@@ -636,10 +855,10 @@ fn download_model(
     let (repo, revision) = model.repo();
     let agent = download_agent(Duration::from_secs(20));
     // Weights last: the small files make the total accurate early on.
-    for name in MODEL_FILES {
+    for (name, (size, digest)) in MODEL_FILES.into_iter().zip(model.manifest()) {
         check_download_cancelled(cancel)?;
         let path = dir.join(name);
-        if path.is_file() {
+        if valid_model_file(&path, size, digest, cancel)? {
             continue;
         }
         let url = format!("https://huggingface.co/openai/{repo}/resolve/{revision}/{name}");
@@ -658,20 +877,29 @@ fn download_model(
             let mut reader = body.into_reader();
             let mut buf = vec![0u8; 1 << 16];
             let mut got = 0u64;
+            let mut hash = Sha256::new();
             loop {
                 let n = read_download_chunk(&mut reader, &mut buf, cancel)
                     .with_context(|| format!("download {name}"))?;
                 if n == 0 {
                     break;
                 }
+                if got + n as u64 > size {
+                    bail!("{name} exceeds its expected size");
+                }
+                hash.update(&buf[..n]);
                 out.write_all(&buf[..n]).context("save model")?;
                 got += n as u64;
                 done.fetch_add(n as u64, Ordering::Relaxed);
             }
             out.flush().context("save model")?;
-            if expected.is_some_and(|len| len != got) {
+            if got != size || expected.is_some_and(|len| len != got) {
                 bail!("{name} download was cut short");
             }
+            if format!("{:x}", hash.finalize()) != digest {
+                bail!("{name} checksum mismatch. Retry the download.");
+            }
+            check_download_cancelled(cancel)?;
             Ok(())
         })();
         if let Err(e) = result {
@@ -679,6 +907,10 @@ fn download_model(
             return Err(e);
         }
         fs::rename(&partial, &path).with_context(|| format!("save {}", path.display()))?;
+    }
+    let marker = dir.join(".needs-repair");
+    if marker.exists() {
+        fs::remove_file(marker).context("finish repairing speech model")?;
     }
     Ok(())
 }
@@ -1045,7 +1277,7 @@ fn decimate(samples: &[f32], cancel: &AtomicBool) -> Result<Vec<f32>> {
 
 /// Type `text` into the focused window, as if from the keyboard.
 #[cfg(windows)]
-fn type_text(text: &str, cancel: &AtomicBool) -> Result<()> {
+fn type_text(text: &str, cancel: &AtomicBool, destination: Delivery) -> Result<()> {
     use std::time::Instant;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -1088,6 +1320,7 @@ fn type_text(text: &str, cancel: &AtomicBool) -> Result<()> {
         .flat_map(|unit| [key(unit, false), key(unit, true)])
         .collect();
     check_transcription_cancelled(cancel)?;
+    destination.verify(focused_target())?;
     let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
     if (sent as usize) < inputs.len() {
         bail!("Windows blocked the typing (is the app running as administrator?)");
@@ -1096,16 +1329,20 @@ fn type_text(text: &str, cancel: &AtomicBool) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn type_text(text: &str, cancel: &AtomicBool) -> Result<()> {
-    if crate::wayland_type::is_wayland() {
+fn type_text(text: &str, cancel: &AtomicBool, destination: Delivery) -> Result<()> {
+    if destination == Delivery::Wayland {
         crate::wayland_type::type_text(text, cancel)
     } else {
-        crate::x11_type::type_text(text, cancel)
+        destination.verify(focused_target())?;
+        let Delivery::Focus(id, _) = destination else {
+            bail!("Cannot verify the destination");
+        };
+        crate::x11_type::type_to_window(text, cancel, id as u32)
     }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn type_text(_text: &str, cancel: &AtomicBool) -> Result<()> {
+fn type_text(_text: &str, cancel: &AtomicBool, _destination: Delivery) -> Result<()> {
     check_transcription_cancelled(cancel)?;
     bail!(
         "typing into other apps isn't available on this platform; the transcript is shown to copy"
@@ -1115,6 +1352,48 @@ fn type_text(_text: &str, cancel: &AtomicBool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_model_files_need_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let _root = use_model_directory_for_test(temp.path());
+        let model = SpeechModel::BaseEn;
+        let dir = model.dir();
+        fs::create_dir_all(&dir).unwrap();
+        for name in MODEL_FILES {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        assert!(!model.is_downloaded());
+        assert!(model.needs_repair());
+        let config = dir.join("config.json");
+        let cancel = AtomicBool::new(false);
+        fs::write(&config, b"abc").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"abc"));
+        assert!(valid_model_file(&config, 3, &digest, &cancel).unwrap());
+        fs::write(&config, b"abd").unwrap();
+        assert!(!valid_model_file(&config, 3, &digest, &cancel).unwrap());
+        assert!(model.verify(&cancel).is_err());
+        assert!(dir.join(".needs-repair").is_file());
+    }
+
+    #[test]
+    fn dictation_cannot_move_to_another_window_or_control() {
+        let target = Delivery::Focus(10, 11);
+        assert!(target.verify(Some(target)).is_ok());
+        for changed in [
+            None,
+            Some(Delivery::Focus(10, 12)),
+            Some(Delivery::Focus(13, 11)),
+            Some(Delivery::Copy),
+        ] {
+            assert!(target.verify(changed).is_err());
+        }
+        let copy = config::Settings {
+            dictation_copy_only: true,
+            ..Default::default()
+        };
+        assert_eq!(Delivery::capture(&copy), Delivery::Copy);
+    }
 
     #[test]
     fn removing_model_files_succeeds_if_the_folder_is_already_gone() {
@@ -1209,6 +1488,31 @@ mod tests {
             drop(worker.jobs);
             worker.thread.join().unwrap();
         }
+    }
+
+    #[test]
+    fn queued_audio_disappears_even_if_the_process_exits_before_the_worker() {
+        const FLAG: &str = "OPENMIC_TEST_EXIT_WITH_AUDIO";
+        if std::env::var_os(FLAG).is_some() {
+            let (mut d, _hold) = Dictation::delayed_for_test();
+            for _ in 0..2 {
+                d.transcribe(SpeechModel::BaseEn, short_take());
+            }
+            assert_eq!(d.pending.load(Ordering::Relaxed), 2);
+            drop(d);
+            std::process::exit(0);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let child=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dictation::tests::queued_audio_disappears_even_if_the_process_exits_before_the_worker"])
+            .env(FLAG,"1").env("TMP",temp.path()).env("TEMP",temp.path()).env("TMPDIR",temp.path()).output().unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert_eq!(
+            fs::read_dir(temp.path().join("openmic-takes"))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[test]

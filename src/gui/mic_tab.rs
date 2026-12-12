@@ -308,6 +308,7 @@ impl App {
             },
             |ui| {
                 let mut changed = false;
+                let mut monitor_changed = false;
                 egui::Grid::new("routing")
                     .num_columns(2)
                     .spacing([12.0, 6.0])
@@ -328,7 +329,13 @@ impl App {
                             ),
                         ] {
                             let label = ui.label(RichText::new(label).weak());
-                            changed |= combo(ui, id, field, pool).labelled_by(label.id).changed();
+                            if combo(ui, id, field, pool).labelled_by(label.id).changed() {
+                                if id == 2 {
+                                    monitor_changed = true;
+                                } else {
+                                    changed = true;
+                                }
+                            }
                             ui.end_row();
                         }
                     });
@@ -337,6 +344,13 @@ impl App {
                     if self.running() {
                         self.restart_engine();
                     }
+                }
+                if monitor_changed {
+                    self.touch();
+                    self.sync_monitor();
+                }
+                if self.needs_monitor() {
+                    ui.colored_label(widgets::text_color(ui, AMBER), "Monitor unavailable. Call audio continues. Choose headphones or reconnect the device.");
                 }
                 ui.add_space(4.0);
                 self.draw_cable_hint(ui);
@@ -556,12 +570,8 @@ impl App {
         if changed.settings {
             self.apply_live();
         }
-        // The monitor device wasn't connected when processing started: open it now.
-        if changed.monitor
-            && self.settings.monitor
-            && self.engine.as_ref().is_some_and(|e| !e.has_monitor())
-        {
-            self.restart_engine();
+        if changed.monitor {
+            self.sync_monitor();
         }
     }
 
@@ -579,6 +589,8 @@ impl App {
         }
         let voice = format!("voice {:.0}%", stats.prob * 100.0);
         self.status = match stats.model {
+            ModelState::Deferred if self.settings.mute => ("Starts when unmuted".into(), MUTED),
+            ModelState::Deferred => ("Bypassed".into(), MUTED),
             ModelState::DeepFilterLoading => (format!("Loading DeepFilterNet… · {voice}"), AMBER),
             ModelState::DeepFilterFailed => (
                 format!("DeepFilterNet unavailable, using RNNoise · {voice}"),
@@ -599,7 +611,15 @@ pub(super) fn combo(
     let mut selected = false;
     let mut response = ComboBox::from_id_salt(id)
         .width(ui.available_width().min(360.0))
-        .selected_text(value.as_str())
+        .selected_text(if value.is_empty() {
+            match id {
+                0 => "Choose a microphone",
+                1 => "Choose a processed output",
+                _ => "System default for previews",
+            }
+        } else {
+            value.as_str()
+        })
         .truncate()
         .show_ui(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
@@ -1324,13 +1344,13 @@ mod tests {
                         Role::Link,
                         "DeepFilterNet",
                         Role::CheckBox,
-                        "Only my voice",
+                        "Speech gate",
                         egui::Key::Enter,
                         "voice",
                     ),
                     (
                         Role::CheckBox,
-                        "Only my voice",
+                        "Speech gate",
                         Role::Link,
                         "DeepFilterNet",
                         egui::Key::Space,
@@ -1565,13 +1585,13 @@ mod tests {
                             Role::Link,
                             "DeepFilterNet",
                             Role::CheckBox,
-                            "Only my voice",
+                            "Speech gate",
                             false,
                             "voice",
                         ),
                         (
                             Role::CheckBox,
-                            "Only my voice",
+                            "Speech gate",
                             Role::Link,
                             "DeepFilterNet",
                             true,
@@ -1587,7 +1607,7 @@ mod tests {
                         ),
                         (
                             Role::Slider,
-                            "Only my voice",
+                            "Speech gate",
                             Role::CheckBox,
                             "Quiet cut-off",
                             false,
@@ -1613,13 +1633,13 @@ mod tests {
                             Role::Link,
                             "DeepFilterNet",
                             Role::CheckBox,
-                            "Only my voice",
+                            "Speech gate",
                             false,
                             "both",
                         ),
                         (
                             Role::CheckBox,
-                            "Only my voice",
+                            "Speech gate",
                             Role::Link,
                             "DeepFilterNet",
                             true,
@@ -1766,13 +1786,13 @@ mod tests {
             (Role::Slider, "Your mic", Some("+3.4 dB")),
             (Role::Slider, "Remove rumble", Some("137 Hz")),
             (Role::Slider, "Remove noise", Some("74%")),
-            (Role::Slider, "Only my voice", Some("61%")),
+            (Role::Slider, "Speech gate", Some("61%")),
             (Role::Slider, "Quiet cut-off", Some("-43 dB")),
-            (Role::Slider, "To Discord", Some("-2.3 dB")),
+            (Role::Slider, "Mic output", Some("-2.3 dB")),
             (Role::Slider, "Hear yourself", Some("44%")),
             (Role::CheckBox, "Remove rumble", None),
             (Role::CheckBox, "Remove noise", None),
-            (Role::CheckBox, "Only my voice", None),
+            (Role::CheckBox, "Speech gate", None),
             (Role::CheckBox, "Quiet cut-off", None),
             (Role::CheckBox, "Hear yourself", None),
             (Role::Link, "DeepFilterNet", None),
@@ -1985,13 +2005,13 @@ mod tests {
             (Role::Slider, "Your mic"),
             (Role::Slider, "Remove rumble"),
             (Role::Slider, "Remove noise"),
-            (Role::Slider, "Only my voice"),
+            (Role::Slider, "Speech gate"),
             (Role::Slider, "Quiet cut-off"),
-            (Role::Slider, "To Discord"),
+            (Role::Slider, "Mic output"),
             (Role::Slider, "Hear yourself"),
             (Role::CheckBox, "Remove rumble"),
             (Role::CheckBox, "Remove noise"),
-            (Role::CheckBox, "Only my voice"),
+            (Role::CheckBox, "Speech gate"),
             (Role::CheckBox, "Quiet cut-off"),
             (Role::CheckBox, "Hear yourself"),
             (Role::Link, "DeepFilterNet"),
@@ -2162,13 +2182,13 @@ mod tests {
             (Role::Slider, "Your mic"),
             (Role::Slider, "Remove rumble"),
             (Role::Slider, "Remove noise"),
-            (Role::Slider, "Only my voice"),
+            (Role::Slider, "Speech gate"),
             (Role::Slider, "Quiet cut-off"),
-            (Role::Slider, "To Discord"),
+            (Role::Slider, "Mic output"),
             (Role::Slider, "Hear yourself"),
             (Role::CheckBox, "Remove rumble"),
             (Role::CheckBox, "Remove noise"),
-            (Role::CheckBox, "Only my voice"),
+            (Role::CheckBox, "Speech gate"),
             (Role::CheckBox, "Quiet cut-off"),
             (Role::CheckBox, "Hear yourself"),
             (Role::Link, "DeepFilterNet"),
@@ -2302,7 +2322,7 @@ mod tests {
                     .unwrap()
                     .1
                     .label(),
-                Some("To Discord")
+                Some("Mic output")
             );
             let rumble_switch = *tree
                 .nodes

@@ -1,26 +1,15 @@
-//! Native Wayland dictation. Only backend setup may fall through: retrying a
-//! phrase after an injection failure would duplicate already inserted text.
+//! Native Wayland dictation requires a keyboard grant from the desktop portal.
 use anyhow::{Context, Result, bail};
 use ashpd::desktop::{
     PersistMode, Session,
     remote_desktop::{DeviceType, KeyState, RemoteDesktop},
 };
-use std::io::{Seek, Write};
-use std::os::fd::AsFd;
+use std::io::Write;
 use std::sync::{
     OnceLock,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
-use wayland_client::{
-    Connection, Dispatch, QueueHandle, delegate_noop,
-    globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_registry, wl_seat},
-};
-use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
-    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
-    zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
-};
+use std::time::Duration;
 
 const KEY_INTERVAL: Duration = Duration::from_millis(12);
 
@@ -84,15 +73,13 @@ pub(crate) fn type_text(text: &str, cancel: &AtomicBool) -> Result<()> {
     pollster::block_on(async {
         let mut cached = PORTAL.lock().await;
         if cached.is_none() {
-            match portal_session().await {
-                Ok(session) => *cached = Some(session),
-                Err(err) => {
-                    crate::logfile::warn(format_args!(
-                        "Wayland keyboard portal unavailable: {err}"
-                    ));
-                    return virtual_keyboard(&symbols, cancel);
-                }
-            }
+            // A declined, cancelled or unavailable session is copy-only.
+            // Never try a second keyboard backend after a portal decision.
+            *cached = Some(
+                portal_session()
+                    .await
+                    .context("Keyboard access unavailable. Copy the transcript instead")?,
+            );
         }
         let (portal, session) = cached.as_ref().expect("portal session was established");
         let result = async {
@@ -171,73 +158,6 @@ fn save_token(path: &std::path::Path, token: &str) -> Result<()> {
     Ok(())
 }
 
-struct State;
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
-    fn event(
-        _: &mut Self,
-        _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-delegate_noop!(State: ignore wl_seat::WlSeat);
-delegate_noop!(State: ignore ZwpVirtualKeyboardManagerV1);
-delegate_noop!(State: ignore ZwpVirtualKeyboardV1);
-
-fn virtual_keyboard(symbols: &[u32], cancel: &AtomicBool) -> Result<()> {
-    let conn = Connection::connect_to_env()?;
-    let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
-    let qh = queue.handle();
-    let manager: ZwpVirtualKeyboardManagerV1 = globals
-        .bind(&qh, 1..=1, ())
-        .context("Wayland typing unavailable; copy the transcript instead")?;
-    let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=1, ())?;
-    let keyboard = manager.create_virtual_keyboard(&seat, &qh, ());
-    // One immutable keymap per phrase avoids racing keymap replacement with
-    // application key processing. Evdev codes 1..=247 map to XKB codes 9..=255.
-    let unique: std::collections::BTreeSet<_> = symbols.iter().copied().collect();
-    if unique.len() > 247 {
-        bail!("too many distinct characters for the virtual keyboard");
-    }
-    let codes: std::collections::BTreeMap<_, _> = unique
-        .into_iter()
-        .enumerate()
-        .map(|(i, sym)| (sym, i as u32 + 1))
-        .collect();
-    let mut names = String::new();
-    let mut bindings = String::new();
-    for (sym, code) in &codes {
-        names.push_str(&format!("<K{code}> = {};", code + 8));
-        bindings.push_str(&format!("key <K{code}> {{ [ 0x{sym:x} ] }};"));
-    }
-    let map = format!(
-        "xkb_keymap {{ xkb_keycodes {{ minimum = 8; maximum = 255; {names} }}; xkb_types {{ type \"ONE_LEVEL\" {{ modifiers = None; map[None] = Level1; level_name[Level1] = \"Any\"; }}; }}; xkb_compatibility {{ }}; xkb_symbols {{ {bindings} }}; }};\0"
-    );
-    let mut file = tempfile::tempfile()?;
-    file.write_all(map.as_bytes())?;
-    file.rewind()?;
-    keyboard.keymap(1, file.as_fd(), u32::try_from(map.len())?);
-    keyboard.modifiers(0, 0, 0, 0);
-    queue.roundtrip(&mut State)?;
-    let started = Instant::now();
-    let result = (|| {
-        for sym in symbols {
-            safe_to_type(cancel)?;
-            let time = started.elapsed().as_millis() as u32;
-            keyboard.key(time, codes[sym], 1);
-            keyboard.key(time, codes[sym], 0);
-            conn.flush()?;
-            std::thread::sleep(KEY_INTERVAL);
-        }
-        Ok(())
-    })();
-    keyboard.destroy();
-    let _ = conn.flush();
-    result
-}
 #[cfg(test)]
 mod tests {
     use super::*;

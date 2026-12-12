@@ -25,13 +25,19 @@ fn startup_hint() -> &'static str {
 impl App {
     pub(super) fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
         let hotkeys_ok = self.hotkeys.is_some();
+        let pending = self.hotkeys.as_ref().is_some_and(|h| h.pending());
+        let refused = self.hotkeys.as_ref().is_some_and(|h| h.any_refused());
         widgets::card(
             ui,
             "HOTKEYS",
             VIOLET,
             |ui| {
-                if hotkeys_ok {
-                    widgets::badge(ui, "Work in any app", GREEN);
+                if pending {
+                    widgets::badge(ui, "Awaiting approval", CYAN);
+                } else if refused {
+                    widgets::badge(ui, "Some unavailable", AMBER);
+                } else if hotkeys_ok {
+                    widgets::badge(ui, "Shortcuts ready", GREEN);
                 }
             },
             |ui| {
@@ -47,6 +53,21 @@ impl App {
                     ui.add_space(4.0);
                 }
                 ui.add_space(4.0);
+                if refused
+                    && !pending
+                    && let Some(hotkeys) = &mut self.hotkeys
+                {
+                    let retry = ui.button("Retry unavailable shortcuts");
+                    widgets::scroll_on_focus(&retry);
+                    if retry.clicked() {
+                        widgets::finish_keyboard_activation(ui.ctx());
+                        self.hotkey_status = match hotkeys.retry(ui.ctx(), self.commands.0.clone())
+                        {
+                            Ok(()) => (String::new(), MUTED),
+                            Err(e) => (e.to_string(), AMBER),
+                        };
+                    }
+                }
                 ui.weak("Soundboard pads get their own hotkeys: right-click a pad.");
                 if !self.hotkey_status.0.is_empty() {
                     ui.label(
@@ -176,11 +197,7 @@ impl App {
         let mut controls = Vec::new();
         ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
             ui.horizontal_wrapped(|ui| {
-                let target_w = if label == "Shortcut" {
-                    64.0
-                } else {
-                    124.0
-                };
+                let target_w = if label == "Shortcut" { 64.0 } else { 124.0 };
                 let label_w = ui.available_width().min(target_w);
                 ui.allocate_ui_with_layout(
                     egui::vec2(label_w, ui.spacing().interact_size.y),
@@ -281,6 +298,20 @@ impl App {
                         }
                     }
                     controls.push(clear);
+                }
+                if !waiting && let (Some(current), Some(keys)) = (current, &self.hotkeys) {
+                    let cmd = match &binding {
+                        Binding::Mute => Command::ToggleMute,
+                        Binding::Bypass => Command::ToggleBypass,
+                        Binding::StopClips => Command::StopClips,
+                        Binding::Dictate => Command::Dictate,
+                        Binding::Pad(path) => Command::PlayPad(path.clone()),
+                    };
+                    if keys.was_refused(current, &cmd) {
+                        ui.colored_label(widgets::text_color(ui, AMBER), "Unavailable");
+                    } else if keys.pending() {
+                        ui.weak("Pending");
+                    }
                 }
                 controls.push(edit);
             })
@@ -454,7 +485,42 @@ impl App {
                         self.touch();
                     }
                 });
-                ui.weak(crate::dictation::entry_hint());
+                // An already queued take has a fixed delivery destination.
+                let can_change = !self.dictation.busy()
+                    && !self
+                        .dictating
+                        .as_ref()
+                        .is_some_and(|r| r.recorder.is_stopping());
+                let copy = ui.add_enabled(
+                    can_change,
+                    egui::Checkbox::new(
+                        &mut self.settings.dictation_copy_only,
+                        "Copy only · never type automatically",
+                    ),
+                );
+                widgets::scroll_on_focus(&copy);
+                if copy.changed() {
+                    self.touch();
+                }
+                #[cfg(target_os = "linux")]
+                if crate::wayland_type::is_wayland() && !self.settings.dictation_copy_only {
+                    let allow = ui.add_enabled(
+                        can_change,
+                        egui::Checkbox::new(
+                            &mut self.settings.allow_wayland_typing,
+                            "Allow Wayland typing into the current app. Focus cannot be verified.",
+                        ),
+                    );
+                    widgets::scroll_on_focus(&allow);
+                    if allow.changed() {
+                        self.touch();
+                    }
+                }
+                if self.settings.dictation_copy_only {
+                    ui.weak("Use Copy below when the transcript is ready.");
+                } else {
+                    ui.weak(crate::dictation::entry_hint());
+                }
 
                 if let Some(recording) = &self.dictating {
                     ui.horizontal(|ui| {
@@ -656,8 +722,12 @@ impl App {
                 ui.ctx().request_repaint();
             }
         } else if !model.is_downloaded() {
+            let repair = model.needs_repair();
             let download = ui
-                .button("Download")
+                .add_enabled(
+                    !repair || !self.dictation.busy(),
+                    egui::Button::new(if repair { "Repair" } else { "Download" }),
+                )
                 .on_hover_text("Downloads once from Hugging Face");
             widgets::scroll_on_focus(&download);
             control = Some(download.id);

@@ -42,6 +42,29 @@ pub fn duration(path: &Path) -> Option<f32> {
     (rate > 0).then(|| frames as f32 / rate as f32)
 }
 
+pub(crate) const MAX_CACHED_SAMPLES: usize = crate::dsp::SR as usize * 600;
+
+// Bound decoded mono storage independently of duration, including high-rate files.
+const MAX_SOURCE_SAMPLES: usize = MAX_CACHED_SAMPLES * 2;
+
+#[derive(Debug)]
+pub(crate) struct ClipTooLong;
+
+impl std::fmt::Display for ClipTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clip too long. Choose up to 10 minutes (5 minutes at 192 kHz).")
+    }
+}
+
+impl std::error::Error for ClipTooLong {}
+
+pub(crate) fn check_clip_size(samples: usize, rate: u32) -> Result<()> {
+    if rate == 0 || samples > MAX_SOURCE_SAMPLES || samples as u64 > 600 * u64::from(rate) {
+        bail!(ClipTooLong);
+    }
+    Ok(())
+}
+
 /// Decode `path` to clipped mono samples at [`dsp::SR`].
 #[cfg(test)]
 pub fn load_clip(path: &Path) -> Result<Vec<f32>> {
@@ -59,6 +82,11 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
 pub fn load_clip_cancellable(path: &Path, cancel: &AtomicBool) -> Result<Vec<f32>> {
     check_cancelled(cancel)?;
     let src = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    decode_file(src, path, cancel)
+}
+
+pub(crate) fn decode_file(src: File, path: &Path, cancel: &AtomicBool) -> Result<Vec<f32>> {
+    check_cancelled(cancel)?;
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
@@ -88,7 +116,7 @@ pub fn load_clip_cancellable(path: &Path, cancel: &AtomicBool) -> Result<Vec<f32
         && let Ok(cap) = usize::try_from(frames)
     {
         // Best-effort preallocation; cap to avoid trusting bogus huge headers.
-        let _ = mono.try_reserve(cap.min(crate::dsp::SR as usize * 600));
+        let _ = mono.try_reserve(cap.min(MAX_CACHED_SAMPLES));
     }
     let mut scratch: Option<(usize, symphonia::core::audio::SignalSpec, SampleBuffer<f32>)> = None;
     let mut rate = 0u32;
@@ -112,6 +140,7 @@ pub fn load_clip_cancellable(path: &Path, cancel: &AtomicBool) -> Result<Vec<f32
                 } else if spec.rate != rate {
                     bail!("audio sample rate changes within the file");
                 }
+                check_clip_size(mono.len().saturating_add(decoded.frames()), rate)?;
                 append_mono_with_scratch(&mut mono, decoded, &mut scratch)?;
             }
             Err(SymphoniaError::DecodeError(_)) => continue,
@@ -149,12 +178,22 @@ fn append_mono_with_scratch(
         .as_ref()
         .is_none_or(|(cap, prev_spec, _)| *cap < capacity || *prev_spec != spec);
     if needs_new {
-        *scratch = Some((capacity, spec, SampleBuffer::<f32>::new(capacity as u64, spec)));
+        *scratch = Some((
+            capacity,
+            spec,
+            SampleBuffer::<f32>::new(capacity as u64, spec),
+        ));
     }
     let (_, _, buf) = scratch.as_mut().expect("initialized above");
     buf.copy_interleaved_ref(decoded);
-    mono.try_reserve(buf.samples().len() / channels)
-        .context("not enough memory to load this clip")?;
+    let needed = mono.len() + buf.samples().len() / channels;
+    if needed > mono.capacity() {
+        let next = needed
+            .max(mono.capacity().saturating_mul(2))
+            .min(MAX_SOURCE_SAMPLES);
+        mono.try_reserve_exact(next - mono.len())
+            .context("not enough memory to load this clip")?;
+    }
     let inv_channels = 1.0 / channels as f64;
     mono.extend(buf.samples().chunks_exact(channels).map(|frame| {
         // Float WAVs can contain non-finite or over-range samples. Silence
@@ -172,12 +211,31 @@ fn append_mono_with_scratch(
 
 /// Catmull-Rom cubic Hermite resampler (matches the realtime streaming core
 /// and preserves high-frequency detail better than linear interpolation).
-fn resample_cubic(input: Vec<f32>, from: u32, to: u32, cancel: &AtomicBool) -> Result<Vec<f32>> {
+fn resample_cubic(
+    mut input: Vec<f32>,
+    from: u32,
+    to: u32,
+    cancel: &AtomicBool,
+) -> Result<Vec<f32>> {
     check_cancelled(cancel)?;
     if input.is_empty() || from == to {
         // Most recordings already use the DSP rate. Keep their allocation
         // instead of briefly needing twice the memory for the entire take.
         return Ok(input);
+    }
+    if let Some(mut filter) = crate::resample::LowPass::new(from, to) {
+        // Compensate the FIR delay so trim offsets and clip length do not move.
+        let delay = filter.delay();
+        let last = input[input.len() - 1];
+        for i in 0..input.len() + delay {
+            if i % 4096 == 0 {
+                check_cancelled(cancel)?;
+            }
+            let value = filter.sample(input.get(i).copied().unwrap_or(last));
+            if i >= delay {
+                input[i - delay] = value;
+            }
+        }
     }
     let n = (((input.len() as f64) * to as f64 / from as f64).round() as usize).max(1);
     let ratio = f64::from(from) / f64::from(to);
@@ -207,6 +265,28 @@ mod tests {
     use super::*;
     use std::io::Write;
     use symphonia::core::audio::{AudioBuffer, Channels, Signal, SignalSpec};
+
+    #[test]
+    fn clip_limits_apply_before_resampling() {
+        for rate in [8000, 48000, 96000] {
+            let limit = rate as usize * 600;
+            assert!(check_clip_size(limit, rate).is_ok());
+            assert!(check_clip_size(limit + 1, rate).is_err());
+        }
+        assert!(check_clip_size(MAX_SOURCE_SAMPLES + 1, 192000).is_err());
+    }
+
+    #[test]
+    fn clip_conversion_rejects_ultrasonic_tones_without_shifting_trim() {
+        let mut input: Vec<_> = (0..9600)
+            .map(|i| (std::f64::consts::TAU * 42000. * i as f64 / 96000.).sin() as f32)
+            .collect();
+        input[4800] += 1.;
+        let result = resample_cubic(input, 96000, 48000, &AtomicBool::new(false)).unwrap();
+        assert_eq!(result.len(), 4800);
+        assert!(result[2400] > 0.4);
+        assert!(result[100..2200].iter().all(|s| s.abs() < 0.001));
+    }
 
     #[test]
     fn downmix_uses_decoded_frames_and_channels() {

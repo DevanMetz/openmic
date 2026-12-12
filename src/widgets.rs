@@ -68,8 +68,7 @@ pub fn configure_text_styles(ctx: &egui::Context) {
             visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 38, 50);
             visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(31, 36, 48);
             visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(48, 55, 72));
-            visuals.widgets.inactive.fg_stroke =
-                Stroke::new(1.0, Color32::from_rgb(226, 232, 242));
+            visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(226, 232, 242));
             visuals.widgets.inactive.corner_radius = r;
             visuals.widgets.inactive.expansion = 0.0;
 
@@ -180,8 +179,7 @@ pub fn paint_nav_icon(painter: &egui::Painter, center: Pos2, icon: NavIcon, colo
         NavIcon::Soundboard => {
             for dx in [-3.4, 3.4] {
                 for dy in [-3.4, 3.4] {
-                    let cell =
-                        Rect::from_center_size(center + Vec2::new(dx, dy), Vec2::splat(4.6));
+                    let cell = Rect::from_center_size(center + Vec2::new(dx, dy), Vec2::splat(4.6));
                     painter.rect_stroke(cell, CornerRadius::same(1), stroke, StrokeKind::Inside);
                 }
             }
@@ -204,10 +202,7 @@ pub fn paint_nav_icon(painter: &egui::Painter, center: Pos2, icon: NavIcon, colo
         NavIcon::Settings => {
             for (dy, knob_x) in [(-4.0, -2.0), (0.0, 2.5), (4.0, -1.0)] {
                 painter.line_segment(
-                    [
-                        center + Vec2::new(-6.0, dy),
-                        center + Vec2::new(6.0, dy),
-                    ],
+                    [center + Vec2::new(-6.0, dy), center + Vec2::new(6.0, dy)],
                     Stroke::new(1.3, color.gamma_multiply(0.65)),
                 );
                 painter.circle_filled(center + Vec2::new(knob_x, dy), 2.1, color);
@@ -561,7 +556,10 @@ pub fn level_meter(ui: &mut egui::Ui, label: &str, peak: Option<f32>, hold: &mut
         // Subtle zone ticks.
         for d in [-18.0, -6.0] {
             painter.line_segment(
-                [Pos2::new(x(d), inner.top()), Pos2::new(x(d), inner.bottom())],
+                [
+                    Pos2::new(x(d), inner.top()),
+                    Pos2::new(x(d), inner.bottom()),
+                ],
                 Stroke::new(1.0, visuals.panel_fill.gamma_multiply(0.8)),
             );
         }

@@ -14,6 +14,7 @@ pub enum ModelState {
     DeepFilterLoading = 1,
     DeepFilter = 2,
     DeepFilterFailed = 3,
+    Deferred = 4,
 }
 
 /// Cleaned mono samples and the model state that produced the preview.
@@ -25,6 +26,7 @@ impl ModelState {
             1 => Self::DeepFilterLoading,
             2 => Self::DeepFilter,
             3 => Self::DeepFilterFailed,
+            4 => Self::Deferred,
             _ => Self::Rnnoise,
         }
     }
@@ -52,6 +54,7 @@ pub struct Cleaner {
     level_gate: f32,
     voice_gate: VoiceGate,
     frames_seen: u32,
+    last_mode: Option<(bool, bool, Model)>,
 }
 
 impl Cleaner {
@@ -66,6 +69,7 @@ impl Cleaner {
             level_gate: 1.0,
             voice_gate: VoiceGate::default(),
             frames_seen: 0,
+            last_mode: None,
         }
     }
 
@@ -86,12 +90,33 @@ impl Cleaner {
                 ModelState::DeepFilter
             }
             Model::DeepFilter if self.deep_failed => ModelState::DeepFilterFailed,
+            Model::DeepFilter if p.mute || p.bypass => ModelState::Deferred,
             Model::DeepFilter => ModelState::DeepFilterLoading,
         }
     }
 
     /// Returns the processed frame and the voice probability.
     pub fn process(&mut self, mic: &[f32; FRAME], p: &Params) -> ([f32; FRAME], f32) {
+        // A delayed frame belongs to the mode in which it was captured.
+        // Reset on an edge only. Keep monitoring voice probability while muted.
+        let mode = (p.mute, p.bypass, p.model);
+        if self
+            .last_mode
+            .replace(mode)
+            .is_some_and(|previous| previous != mode)
+        {
+            self.highpass = HighPass::new(p.highpass_hz);
+            self.dry_history.fill([0.0; FRAME]);
+            self.level_gate = 1.0;
+            self.voice_gate.reset();
+            self.rnn.reset();
+            self.frames_seen = 0;
+            // The worker owns both recurrent state and pending replies. Disconnect
+            // it without waiting on the audio thread. RNNoise covers the new load.
+            if p.mute || p.bypass || p.model != Model::DeepFilter {
+                self.deep = None;
+            }
+        }
         let mut dry: [f32; FRAME] =
             std::array::from_fn(|i| (mic[i] * p.input_gain).clamp(-1.0, 1.0));
         if p.highpass {
@@ -228,6 +253,7 @@ pub mod rnn {
 
     unsafe extern "C" {
         fn rnnoise_create(model: *const std::ffi::c_void) -> *mut DenoiseState;
+        fn rnnoise_init(st: *mut DenoiseState, model: *const std::ffi::c_void) -> i32;
         fn rnnoise_destroy(st: *mut DenoiseState);
         fn rnnoise_process_frame(
             st: *mut DenoiseState,
@@ -252,6 +278,12 @@ pub mod rnn {
                     st: rnnoise_create(std::ptr::null()),
                 }
             }
+        }
+
+        pub fn reset(&mut self) {
+            // SAFETY: st is exclusively owned and initialized with the same built-in model.
+            let ret = unsafe { rnnoise_init(self.st, std::ptr::null()) };
+            assert_eq!(ret, 0, "could not reset RNNoise");
         }
 
         /// Process `frame` in place; returns voice probability.
@@ -508,6 +540,66 @@ mod tests {
             cleaner.deep_filter(&[0.0; FRAME], 1.0).is_none(),
             "keep fallback stable without spawning another worker"
         );
+    }
+
+    #[test]
+    fn pause_edges_never_replay_delayed_mic_samples() {
+        let tone = std::array::from_fn(|i| 0.25 * (std::f32::consts::TAU * i as f32 / 48.).sin());
+        for model in [Model::Rnnoise, Model::DeepFilter] {
+            for bypass in [false, true] {
+                let mut c = Cleaner::new();
+                let p = Params {
+                    model,
+                    strength: 0.7,
+                    voice_gate: false,
+                    ..Default::default()
+                };
+                if model == Model::DeepFilter {
+                    c.wait_for_deep_filter();
+                }
+                for _ in 0..40 {
+                    c.process(&tone, &p);
+                }
+                for _ in 0..10 {
+                    let (frame, _) = c.process(
+                        &tone,
+                        &Params {
+                            mute: !bypass,
+                            bypass,
+                            ..p
+                        },
+                    );
+                    if !bypass {
+                        assert_eq!(frame, [0.; FRAME]);
+                    }
+                }
+                if model == Model::DeepFilter {
+                    c.wait_for_deep_filter();
+                }
+                for _ in 0..8 {
+                    let (frame, _) = c.process(&[0.; FRAME], &p);
+                    assert!(
+                        frame.iter().all(|x| x.abs() < 1e-6),
+                        "{model:?} bypass={bypass}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paused_start_defers_loading() {
+        for mute in [true, false] {
+            let p = Params {
+                mute,
+                bypass: !mute,
+                ..Params::default()
+            };
+            let mut c = Cleaner::new();
+            c.process(&[0.; FRAME], &p);
+            assert!(c.deep.is_none());
+            assert_eq!(c.state(&p), ModelState::Deferred);
+        }
     }
 
     #[test]
