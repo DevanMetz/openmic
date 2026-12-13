@@ -355,7 +355,7 @@ impl Stream {
         self.state.shift.store(shift, Ordering::Relaxed);
         self.state
             .epoch
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |e| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |e| {
                 ((e & 1 != 0) != pass).then_some(e + 1)
             })
             .ok();
