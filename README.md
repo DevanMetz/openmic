@@ -1,10 +1,27 @@
 # OpenMic
 
-OpenMic is a local, real-time microphone cleaner and soundboard for Windows and Linux. It cleans your voice with DeepFilterNet 3 (or the lighter RNNoise), silences everything that isn't speech, mixes optional sound clips, and sends the result to VB-Audio Virtual Cable (or OpenMic Virtual Cable on Linux) for Discord or any other voice application.
+OpenMic cleans your microphone in real time on **Windows and Linux**. Reduce background noise, apply voice effects and mix in soundboard clips, then send the result to Discord or another voice app through a virtual microphone.
 
-Audio stays on your computer. Nothing is kept unless you use **Record** or speech to text; **Test my mic** records five seconds only long enough to play it back, and nothing is uploaded. The only network requests are the speech model download you ask for, the daily check for new OpenMic releases (which you can turn off) and an update download you start.
+[Download OpenMic](https://github.com/DevanMetz/openmic/releases/latest) · [Windows setup](#windows-requirements) · [Linux setup](#linux) · [Discord setup](#discord-setup) · [Screenshots](#screenshots)
 
-![OpenMic v0.4.0 running with live scope and processing controls](docs/screenshot.png)
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/voice-light.png">
+  <img src="docs/screenshot.png" alt="OpenMic Voice page showing routing, effects, input and processed levels, speech gate and AI voice controls">
+</picture>
+
+**Audio stays on your computer.** Built-in voice processing and dictation run locally. OpenMic connects to the internet for requested speech model downloads, optional daily update checks and updates you choose to download. [AI Voice](#ai-voice-experimental) requires separate model files.
+
+## Screenshots
+
+Select a screenshot to see it at full size. These examples use sample audio and device names. View the Voice page in [light mode](docs/screenshots/voice-light.png) or [dark mode](docs/screenshot.png).
+
+| [Soundboard](#soundboard) | [Record](#record) |
+| --- | --- |
+| [![Soundboard with eight color-coded pads and separate clip and headphone volume sliders](docs/screenshots/soundboard.png)](docs/screenshots/soundboard.png) | [![Record page with a finished waveform and buttons to save a WAV or add it to the soundboard](docs/screenshots/record.png)](docs/screenshots/record.png) |
+| Turn down clips in your headphones without changing what others hear. | Capture your mic or computer audio and turn a take into a sound pad. |
+| **[Dictation](#speech-to-text)** | **[Settings](#hotkeys-and-the-notification-area)** |
+| [![Dictation shortcut, local Whisper model and a transcript ready to copy](docs/screenshots/dictation.png)](docs/screenshots/dictation.png) | [![Settings for global hotkeys, startup, the floating strip and updates](docs/screenshots/settings.png)](docs/screenshots/settings.png) |
+| Hold a shortcut to dictate, then copy the transcript or type it into another app. | Assign global shortcuts and choose how OpenMic starts and minimizes. |
 
 ## Features
 
@@ -21,6 +38,7 @@ Audio stays on your computer. Nothing is kept unless you use **Record** or speec
 - Audio threads run in Windows' Pro Audio scheduling class, and on Linux at real-time priority through RealtimeKit, for fewer dropouts under load
 - Noise-reduction strength, input/output gain and an optional level-based gate
 - Live voice effects with pitch shifting, a robot voice, tone filters, room ambience and echo
+- [Local AI voice conversion](#ai-voice-experimental) with model selection, headphone previews and pass-through
 - Processing presets (Balanced, Mechanical keyboard, Quiet room, Noisy room, Low CPU) plus your own
 - Live bypass and microphone mute
 - Global hotkeys for mute, bypass, stopping clips and every soundboard pad; they work while another app (or a game) has focus
@@ -210,6 +228,8 @@ Hover details appear above or below the strip and stay within the screen without
 Trim waveforms load in the background, including while OpenMic is stopped. The menu shows **Loading waveform…** until the controls are ready, or **Retry waveform** if the file could not be read. Click **Preview locally** to hear the selection on your monitor headphones or speakers, even while OpenMic is stopped or **Hear soundboard** is off. Preview uses the clip, soundboard, and monitor volumes. Click **Stop preview**, change a trim point, or close the editor to stop listening. If an edited file is shorter than the saved points, the menu shows those points and offers **Reset** to use the full current clip. Closing it cancels an unfinished preview unless the pad is also waiting to play.
 
 The first playback after launch, or after editing a clip, loads its audio in the background. The pad shows **Loading**; click it again or use **Stop clips** to cancel. Cached clips start immediately. With overlap off, choosing another pad cancels older pending playback; with overlap on, requested clips load one at a time and start as each is ready. A failed load stays marked **Failed** on its pad, even when another clip plays. Hover for the full error and click to retry. Starred pads also show failures in red with a **!** on the strip.
+
+## Record
 
 To make a clip, choose **Microphone** (the selected raw mic) or **Computer audio** (the Windows default output or another playback device), then click **Record** and **Stop recording**. While it records, a live waveform, level meter and running file size show what's being captured; afterwards the whole take is drawn so you can check it before keeping it. Name the take and choose **Save WAV** or **Add to soundboard**. Takes are written to disk as they record, so there's no time limit beyond the WAV format's 4 GB (about six hours of 48 kHz stereo); a take you discard is deleted. Check the full device name before you start. If capture is interrupted, **Partial take** identifies the audio you can still save. Computer audio records the full mix playing through the chosen output, and recording works even when OpenMic processing is stopped.
 

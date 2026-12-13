@@ -15,6 +15,8 @@ Run the app to verify UI or device-routing changes. For audio changes, explain t
 
 To see UI changes without launching the app, `cargo test --release -- --ignored snapshot` renders the Voice page and the other pages to PNGs in `target/snapshots/` (a test-only software renderer; needs Python with Pillow).
 
+To refresh the README screenshots on Windows, run `cargo test --release --locked gui::snapshot::snapshot_console -- --ignored --exact`. Review the images in `target/snapshots/` before copying them. Use `readme-voice-dark.png` for `docs/screenshot.png` and `readme-voice-light.png` for `docs/screenshots/voice-light.png`. Copy the Soundboard, Record, Dictation and Settings images to `docs/screenshots/`, removing the `console-` prefix from each filename.
+
 Builds without `--release` show **dev build** in the title. They process audio at full speed but never update themselves.
 
 Run `cargo fmt --all -- --check` and `python3 -B scripts/test_verify_release.py` alongside the Rust checks. The Python tests require `cryptography` and use temporary keys.

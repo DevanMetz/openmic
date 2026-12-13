@@ -738,6 +738,22 @@ fn snapshot_console() {
             mix: 0.8,
         };
         snapshot(&mut app, "voice-effects", size, 1.15, true);
+        // Show the entire Voice page without requiring a local model installation.
+        app.ai_models.push(crate::rvc::Model {
+            label: "Heart · US English".into(),
+            path: "MeanVC2/af_heart.wav".into(),
+            natural: true,
+        });
+        for (theme, dark) in [("dark", true), ("light", false)] {
+            snapshot(
+                &mut app,
+                &format!("readme-voice-{theme}"),
+                egui::vec2(1180., 980.),
+                1.4,
+                dark,
+            );
+        }
+        app.ai_models.clear();
         snapshot(
             &mut app,
             "voice-effects-light",
@@ -766,9 +782,12 @@ fn snapshot_console() {
     );
     app.settings.hotkeys.mute = Some("Ctrl+Alt+M".into());
     app.settings.hotkeys.dictate = Some("Ctrl+Alt+D".into());
+    app.tray = Some(crate::tray::Tray::present_for_test());
     for page in super::Page::ALL {
         app.page = page;
         if page == super::Page::Soundboard {
+            app.settings.monitor_clips = true;
+            app.settings.clip_monitor_volume = 0.35;
             let key = super::clip_key(&app.settings.sounds[0].path);
             app.playing.push(key);
             app.pad_progress.insert(
