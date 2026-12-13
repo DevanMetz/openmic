@@ -1,9 +1,12 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      warm_release_cache:
+        description: Build and cache the Windows release profile on main
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -54,7 +57,7 @@ jobs:
   # default branch, so caches saved by earlier tag builds were never reused
   # and every release compiled all dependencies from scratch (~15 minutes).
   release-cache:
-    if: github.event_name == 'push'
+    if: inputs.warm_release_cache && github.ref == 'refs/heads/main'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

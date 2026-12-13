@@ -21,6 +21,8 @@ Builds without `--release` show **dev build** in the title. They process audio a
 
 Run `cargo fmt --all -- --check` and `python3 -B scripts/test_verify_release.py` alongside the Rust checks. The Python tests require `cryptography` and use temporary keys.
 
-For a release, prepare `docs/releases/vX.Y.Z.md` and tag the matching version only after Windows `check` and Linux `linux` have passed on the same commit. The release workflow checks those jobs, builds both packages and signs them with `OPENMIC_SIGNING_KEY`. The verifier reads the public key from `src/update.rs`. It checks both packages, checksums and signatures before upload and again after downloading the staged draft. A failed staging run can resume the draft. The workflow refuses to replace an already published release.
+CI is manual. Use **Actions → CI → Run workflow** and select the branch to check. The extra Windows release-cache build is optional and off by default.
+
+For a release, prepare `docs/releases/vX.Y.Z.md`, push the release commit to main and run `gh workflow run ci.yml --ref main`. Tag the matching version only after Windows `check` and Linux `linux` have passed on that exact commit. The release workflow checks those jobs, builds both packages and signs them with `OPENMIC_SIGNING_KEY`. The verifier reads the public key from `src/update.rs`. It checks both packages, checksums and signatures before upload and again after downloading the staged draft. A failed staging run can resume the draft. The workflow refuses to replace an already published release.
 
 Keep pull requests focused and explain the user-facing effect and checks run. Do not commit private audio recordings, device-specific settings, credentials, or generated build output. Code is under the [MIT license](LICENSE); vendored RNNoise retains its own license.
