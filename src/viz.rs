@@ -122,9 +122,9 @@ fn draw_row(
             }
             ui.vertical(|ui| {
                 ui.set_width(TITLE_WIDTH.min((row_width - SWITCH_WIDTH - spacing).max(0.0)));
-                let title = RichText::new(row.title).strong();
+                let title = RichText::new(row.title).font(widgets::heading(ui, 13.5));
                 ui.label(if active { title } else { title.weak() });
-                ui.label(RichText::new(row.explain).small().weak());
+                ui.label(RichText::new(row.explain).size(11.).weak());
             });
             // Keep the picture and its value together on a second line when
             // the window cannot fit the switch, title, picture and value.
@@ -168,8 +168,12 @@ fn draw_row(
             widgets::scroll_on_focus(&picture);
             ui.vertical(|ui| {
                 ui.set_width(VALUE_WIDTH);
-                let value = RichText::new(&row.value).monospace().strong();
-                ui.label(if active { value } else { value.weak() });
+                let value = RichText::new(&row.value).monospace().color(if active {
+                    widgets::text_color(ui, CYAN)
+                } else {
+                    ui.visuals().weak_text_color()
+                });
+                ui.label(value);
                 if let Some(text) = row.value_link {
                     // egui's text selection overwrites the link's assistive role.
                     ui.style_mut().interaction.selectable_labels = false;
@@ -234,8 +238,86 @@ fn switch(ui: &egui::Ui, rect: Rect, on: bool, hovered: bool) {
     } else {
         track.left() + 8.0
     };
-    ui.painter()
-        .circle_filled(Pos2::new(knob, track.center().y), 5.5, Color32::WHITE);
+    ui.painter().circle_filled(
+        Pos2::new(knob, track.center().y),
+        5.5,
+        if on {
+            Color32::from_rgb(19, 50, 43)
+        } else {
+            visuals.weak_text_color()
+        },
+    );
+}
+
+/// A shared scale lets you compare the incoming level with the voice that
+/// leaves the processing chain, before any soundboard clips are added.
+pub fn signal_history(ui: &mut egui::Ui, frames: &[ScopeFrame]) {
+    let height = (ui.ctx().content_rect().height() - 651.).clamp(92., 164.);
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    response.on_hover_text(
+        "Last 3 seconds of mic audio, before and after processing. Levels are RMS in dBFS.",
+    );
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 8., ui.visuals().extreme_bg_color);
+    let weak = ui.visuals().weak_text_color();
+    let axis = FontId::monospace(10.);
+    let chart = Rect::from_min_max(
+        rect.min + Vec2::new(36., 31.),
+        rect.max - Vec2::new(12., 11.),
+    );
+    let grid = Stroke::new(1., weak.gamma_multiply(0.14));
+    for mark in [-60, -30, 0] {
+        let y = level_y(chart, mark as f32);
+        p.text(
+            Pos2::new(chart.left() - 7., y),
+            Align2::RIGHT_CENTER,
+            mark.to_string(),
+            axis.clone(),
+            weak,
+        );
+        p.hline(chart.x_range(), y, grid);
+    }
+    for i in 0..=6 {
+        let x = chart.left() + chart.width() * i as f32 / 6.;
+        p.vline(x, chart.y_range(), grid);
+    }
+    let input = widgets::text_color(ui, VIOLET);
+    let processed = widgets::text_color(ui, CYAN);
+    for (x, label, color) in [(16., "Input", input), (82., "Processed", processed)] {
+        let dot = rect.min + Vec2::new(x, 15.);
+        p.circle_filled(dot, 3.0, color);
+        p.text(
+            dot + Vec2::new(8., 0.),
+            Align2::LEFT_CENTER,
+            label,
+            widgets::heading(ui, 11.5),
+            ui.visuals().text_color(),
+        );
+    }
+    p.text(
+        rect.right_top() + Vec2::new(-12., 15.),
+        Align2::RIGHT_CENTER,
+        "3 s  /  dBFS",
+        axis,
+        weak,
+    );
+    if frames.is_empty() {
+        idle(
+            &p,
+            chart,
+            "Waiting for mic audio",
+            weak,
+            ui.visuals().extreme_bg_color,
+        );
+        return;
+    }
+    let before = |f: &ScopeFrame| level_y(chart, f.input_db);
+    let after = |f: &ScopeFrame| level_y(chart, f.output_db);
+    area_fill(&p, chart, frames, before, input.gamma_multiply(0.30));
+    area_fill(&p, chart, frames, after, processed.gamma_multiply(0.43));
+    trace(&p, chart, frames, before, input);
+    trace(&p, chart, frames, after, processed);
 }
 
 /// x for history frame `i` of `len`, newest at the right edge.
@@ -355,7 +437,7 @@ fn dashed(painter: &egui::Painter, rect: Rect, y: f32, color: Color32) {
     painter.extend(Shape::dashed_line(&line, Stroke::new(1.0, color), 4.0, 3.0));
 }
 
-fn idle(painter: &egui::Painter, rect: Rect, text: &str, color: Color32) {
+fn idle(painter: &egui::Painter, rect: Rect, text: &str, color: Color32, background: Color32) {
     let mut job = egui::epaint::text::LayoutJob::simple_singleline(
         text.to_owned(),
         FontId::proportional(11.0),
@@ -363,7 +445,10 @@ fn idle(painter: &egui::Painter, rect: Rect, text: &str, color: Color32) {
     );
     job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(rect.width());
     let galley = painter.layout_job(job);
-    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+    let bounds = Rect::from_center_size(rect.center(), galley.size());
+    // Break the gate threshold line behind its explanation.
+    painter.rect_filled(bounds.expand2(Vec2::new(4., 1.)), 3., background);
+    painter.galley(bounds.min, galley, color);
 }
 
 /// Change `value` by a relative drag (up or right increases), `per_px` a pixel.
@@ -554,6 +639,10 @@ pub fn voice_rows(
     let mut changed = Changed::default();
     let weak = ui.visuals().weak_text_color();
     let live = !frames.is_empty();
+    let background = ui.visuals().extreme_bg_color;
+    let input_color = widgets::text_color(ui, VIOLET);
+    let output_color = widgets::text_color(ui, CYAN);
+    let threshold_color = widgets::text_color(ui, AMBER);
 
     // ---- Your mic --------------------------------------------------------
     let row = Row {
@@ -580,11 +669,11 @@ pub fn voice_rows(
                 r,
                 frames,
                 |f| level_y(r, f.input_db),
-                CYAN.gamma_multiply(0.16),
+                input_color.gamma_multiply(0.20),
             );
-            trace(p, r, frames, |f| level_y(r, f.input_db), CYAN);
+            trace(p, r, frames, |f| level_y(r, f.input_db), input_color);
         } else {
-            idle(p, r, "Start to see your mic", weak);
+            idle(p, r, "Start to see your mic", weak, background);
         }
     });
     changed.settings |= drag_by(&input.picture, &mut s.input_gain_db, 0.25, INPUT_GAIN_RANGE)
@@ -610,7 +699,9 @@ pub fn voice_rows(
         cursor: CursorIcon::ResizeHorizontal,
     };
     let cutoff_hz = s.highpass_hz;
-    let input = draw_row(ui, &row, |p, r, _| rumble_picture(p, r, cutoff_hz, weak));
+    let input = draw_row(ui, &row, |p, r, _| {
+        rumble_picture(p, r, cutoff_hz, weak, threshold_color)
+    });
     changed.settings |= toggle(input.switched, &mut s.highpass);
     changed.settings |= drag_to(
         &input.picture,
@@ -655,11 +746,11 @@ pub fn voice_rows(
                 r,
                 frames,
                 |f| level_y(r, f.input_db),
-                CYAN.gamma_multiply(0.28),
+                input_color.gamma_multiply(0.28),
             );
-            trace(p, r, frames, |f| level_y(r, f.output_db), GREEN);
+            trace(p, r, frames, |f| level_y(r, f.output_db), output_color);
         } else {
-            idle(p, r, "Blue input · green output", weak);
+            idle(p, r, "Input and processed voice", weak, background);
         }
     });
     if input.switched {
@@ -705,13 +796,13 @@ pub fn voice_rows(
                 r,
                 frames,
                 |f| f.voice_gate > 0.5,
-                GREEN.gamma_multiply(0.16),
+                output_color.gamma_multiply(0.16),
             );
-            trace(p, r, frames, |f| prob_y(r, f.prob), VIOLET);
+            trace(p, r, frames, |f| prob_y(r, f.prob), input_color);
         }
-        dashed(p, r, prob_y(r, threshold), VIOLET);
+        dashed(p, r, prob_y(r, threshold), input_color);
         if !live {
-            idle(p, r, "green: when your voice gets through", weak);
+            idle(p, r, "Speech above the line passes", weak, background);
         }
     });
     changed.settings |= toggle(input.switched, &mut s.voice_gate);
@@ -761,9 +852,9 @@ pub fn voice_rows(
             }
             trace(p, r, frames, |f| level_y(r, f.input_db), weak);
         }
-        dashed(p, r, level_y(r, gate_db), AMBER);
+        dashed(p, r, level_y(r, gate_db), threshold_color);
         if !live {
-            idle(p, r, "below the line is muted", weak);
+            idle(p, r, "Audio below the line is muted", weak, background);
         }
     });
     changed.settings |= toggle(input.switched, &mut s.gate);
@@ -811,11 +902,11 @@ pub fn voice_rows(
                 r,
                 frames,
                 |f| level_y(r, f.output_db),
-                GREEN.gamma_multiply(0.16),
+                output_color.gamma_multiply(0.16),
             );
-            trace(p, r, frames, |f| level_y(r, f.output_db), GREEN);
+            trace(p, r, frames, |f| level_y(r, f.output_db), output_color);
         } else {
-            idle(p, r, "Processed mic level", weak);
+            idle(p, r, "Processed mic level", weak, background);
         }
     });
     changed.settings |= drag_by(
@@ -852,7 +943,7 @@ pub fn voice_rows(
         p.rect_filled(
             Rect::from_min_max(bar.min, Pos2::new(fill_right, bar.bottom())),
             4.0,
-            CYAN,
+            output_color,
         );
         if volume > 0.0 {
             p.circle_filled(
@@ -923,7 +1014,7 @@ fn freq_x(rect: Rect, hz: f32) -> f32 {
 }
 
 /// The filter's curve from low pitch (left) to high: what's under it is cut.
-fn rumble_picture(p: &egui::Painter, r: Rect, cutoff_hz: f32, weak: Color32) {
+fn rumble_picture(p: &egui::Painter, r: Rect, cutoff_hz: f32, weak: Color32, tone: Color32) {
     let (min_db, max_db) = (-40.0, 3.0);
     let y =
         |db: f32| r.top() + (max_db - db.clamp(min_db, max_db)) / (max_db - min_db) * r.height();
@@ -937,12 +1028,12 @@ fn rumble_picture(p: &egui::Painter, r: Rect, cutoff_hz: f32, weak: Color32) {
     p.rect_filled(
         Rect::from_x_y_ranges(r.left()..=cut, r.y_range()),
         0.0,
-        AMBER.gamma_multiply(0.14),
+        tone.gamma_multiply(0.14),
     );
-    p.add(Shape::line(points, Stroke::new(1.5, AMBER)));
+    p.add(Shape::line(points, Stroke::new(1.5, tone)));
     p.line_segment(
         [Pos2::new(cut, r.top()), Pos2::new(cut, r.bottom())],
-        Stroke::new(2.0, AMBER),
+        Stroke::new(2.0, tone),
     );
     p.text(
         r.right_bottom() - Vec2::new(2.0, 1.0),
@@ -1276,7 +1367,7 @@ mod tests {
                             if info.label.as_deref() == Some(label) && info.selected == Some(next_on))),
                             "{input} announces the new {label} state");
                         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Circle(knob)
-                            if rect.contains(knob.center) && knob.fill == Color32::WHITE && (knob.center.x > rect.center().x) == next_on)),
+                            if rect.contains(knob.center) && knob.radius == 5.5 && (knob.center.x > rect.center().x) == next_on)),
                             "the {label} knob agrees with its announced state");
                         if input == "assistive" {
                             assert!(

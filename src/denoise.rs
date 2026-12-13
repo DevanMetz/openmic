@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 
+use crate::dsp::effects::EffectChain;
 use crate::dsp::{FRAME, HIGHPASS_HZ, HighPass, Model, Params, VoiceGate, apply_processing};
 
 /// What the cleaner is actually running, for the GUI.
@@ -43,8 +44,10 @@ const VAD_WARMUP_FRAMES: u32 = 20; // 200 ms
 
 /// The full voice chain for one 10 ms frame:
 /// input gain -> high-pass -> RNNoise (always: it is the voice detector)
-/// -> DeepFilterNet when selected -> blend/level gate/output gain -> voice gate.
+/// -> DeepFilterNet when selected -> blend/level gate/output gain -> voice gate
+/// -> voice effects. Soundboard mixing happens separately in the engine.
 pub struct Cleaner {
+    effects: EffectChain,
     rnn: rnn::Denoiser,
     deep: Option<DeepFilterWorker>,
     deep_failed: bool,
@@ -60,6 +63,7 @@ pub struct Cleaner {
 impl Cleaner {
     pub fn new() -> Self {
         Self {
+            effects: EffectChain::new(),
             rnn: rnn::Denoiser::new(),
             deep: None,
             deep_failed: false,
@@ -106,6 +110,7 @@ impl Cleaner {
             .is_some_and(|previous| previous != mode)
         {
             self.highpass = HighPass::new(p.highpass_hz);
+            self.effects.reset();
             self.dry_history.fill([0.0; FRAME]);
             self.level_gate = 1.0;
             self.voice_gate.reset();
@@ -174,6 +179,9 @@ impl Cleaner {
                 .process(&mut z, gate_prob, p.voice_threshold);
         } else {
             self.voice_gate.reset();
+        }
+        if !p.mute && !p.bypass {
+            self.effects.process(&mut z, p.effects);
         }
         (z, prob)
     }

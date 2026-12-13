@@ -10,10 +10,16 @@ use crate::gui::{AMBER, CYAN, GREEN, MUTED, RED, VIOLET};
 
 /// Text on a filled accent-colored background.
 const ON_ACCENT: Color32 = Color32::from_gray(18);
-const LIGHT_CYAN: Color32 = Color32::from_rgb(0x07, 0x59, 0x85);
+const LIGHT_CYAN: Color32 = Color32::from_rgb(0x00, 0x64, 0x55);
 
-/// Studio-grade sidebar surface fill, slightly recessed from the main canvas.
-pub fn sidebar_fill(dark_mode: bool) -> Color32 {
+pub fn heading(ui: &egui::Ui, size: f32) -> FontId {
+    let mut id = egui::TextStyle::Heading.resolve(ui.style());
+    id.size = size;
+    id
+}
+
+/// Compact strip background.
+pub fn strip_fill(dark_mode: bool) -> Color32 {
     if dark_mode {
         Color32::from_rgb(13, 15, 20)
     } else {
@@ -24,126 +30,107 @@ pub fn sidebar_fill(dark_mode: bool) -> Color32 {
 /// Hairline separator / card border color for the current theme.
 pub fn hairline(dark_mode: bool) -> Color32 {
     if dark_mode {
-        Color32::from_rgb(38, 43, 56)
+        Color32::from_rgb(49, 55, 65)
     } else {
-        Color32::from_rgb(216, 222, 232)
+        Color32::from_rgb(212, 220, 227)
     }
 }
 
-/// Configure OpenMic's studio-grade dark & light themes and polish
-/// while preserving `ThemePreference::System`, compact zoomed-window ergonomics,
-/// and WCAG AA (>= 4.5:1) contrast.
+/// Prefer a native semibold for labels. Keep egui's full glyph fallback chain
+/// and use the built-in face when a platform has no matching system font.
+fn heading_family(ctx: &egui::Context) -> egui::FontFamily {
+    use std::sync::{Arc, OnceLock};
+    static FACE: OnceLock<Option<Arc<egui::FontData>>> = OnceLock::new();
+    let font = FACE.get_or_init(|| {
+        #[cfg(windows)]
+        let bytes = std::env::var_os("WINDIR").and_then(|dir| {
+            std::fs::read(std::path::PathBuf::from(dir).join("Fonts/seguisb.ttf")).ok()
+        });
+        #[cfg(not(windows))]
+        let bytes = [
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ]
+        .iter()
+        .find_map(|path| std::fs::read(path).ok());
+        bytes.map(|b| Arc::new(egui::FontData::from_owned(b)))
+    });
+    let Some(font) = font else {
+        return egui::FontFamily::Proportional;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    let mut faces = fonts.families[&egui::FontFamily::Proportional].clone();
+    let family = egui::FontFamily::Name("OpenMic heading".into());
+    fonts.font_data.insert("semibold".into(), Arc::clone(font));
+    faces.insert(0, "semibold".into());
+    fonts.families.insert(family.clone(), faces);
+    ctx.set_fonts(fonts);
+    family
+}
+
+/// Shared surface, text, and interactive state colors for both themes.
 pub fn configure_text_styles(ctx: &egui::Context) {
+    let heading = heading_family(ctx);
     ctx.all_styles_mut(|style| {
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, FontId::new(18.0, heading.clone()));
         style.spacing.combo_height = 240.0;
+        let v = &mut style.visuals;
+        let dark = v.dark_mode;
+        let color = |night: [u8; 3], day: [u8; 3]| {
+            let [r, g, b] = if dark { night } else { day };
+            Color32::from_rgb(r, g, b)
+        };
+        let ink = color([233, 239, 244], [27, 38, 49]);
+        let accent = if dark { CYAN } else { LIGHT_CYAN };
+        let edge = hairline(dark);
+        v.panel_fill = color([15, 18, 23], [240, 244, 247]);
+        v.window_fill = color([28, 33, 40], [255, 255, 255]);
+        v.faint_bg_color = color([23, 27, 34], [255, 255, 255]);
+        v.extreme_bg_color = color([12, 16, 21], [232, 238, 243]);
+        v.code_bg_color = v.extreme_bg_color;
+        v.override_text_color = Some(ink);
+        v.weak_text_color = Some(color([164, 178, 192], [76, 92, 107]));
+        v.hyperlink_color = accent;
+        v.window_corner_radius = CornerRadius::same(10);
+        v.menu_corner_radius = CornerRadius::same(8);
+        v.window_stroke = Stroke::new(1.0, edge);
+        v.slider_trailing_fill = true;
+        v.selection.bg_fill = color([24, 73, 69], [209, 243, 234]);
+        v.selection.stroke = Stroke::new(1.5, accent);
 
-        let visuals = &mut style.visuals;
-        let dark = visuals.dark_mode;
-        visuals.window_corner_radius = CornerRadius::same(10);
-        visuals.menu_corner_radius = CornerRadius::same(8);
-        visuals.slider_trailing_fill = true;
-
-        if dark {
-            visuals.panel_fill = Color32::from_rgb(17, 19, 24);
-            visuals.window_fill = Color32::from_rgb(22, 25, 33);
-            visuals.faint_bg_color = Color32::from_rgb(24, 27, 35);
-            visuals.extreme_bg_color = Color32::from_rgb(11, 13, 18);
-            visuals.code_bg_color = Color32::from_rgb(14, 17, 24);
-            visuals.override_text_color = Some(Color32::from_rgb(235, 240, 248));
-            visuals.weak_text_color = Some(Color32::from_rgb(156, 166, 184));
-            visuals.hyperlink_color = CYAN;
-            visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(44, 50, 66));
-
-            visuals.selection.bg_fill = Color32::from_rgb(20, 66, 92);
-            visuals.selection.stroke = Stroke::new(1.5, CYAN);
-
-            let r = CornerRadius::same(4);
-            visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 27, 35);
-            visuals.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(24, 27, 35);
-            visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, hairline(true));
-            visuals.widgets.noninteractive.fg_stroke =
-                Stroke::new(1.0, Color32::from_rgb(212, 220, 232));
-            visuals.widgets.noninteractive.corner_radius = r;
-
-            visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 38, 50);
-            visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(31, 36, 48);
-            visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(48, 55, 72));
-            visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(226, 232, 242));
-            visuals.widgets.inactive.corner_radius = r;
-            visuals.widgets.inactive.expansion = 0.0;
-
-            visuals.widgets.hovered.bg_fill = Color32::from_rgb(43, 50, 66);
-            visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(41, 47, 62);
-            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(72, 84, 108));
-            visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::from_rgb(248, 250, 252));
-            visuals.widgets.hovered.corner_radius = r;
-            visuals.widgets.hovered.expansion = 0.0;
-
-            visuals.widgets.active.bg_fill = Color32::from_rgb(50, 58, 78);
-            visuals.widgets.active.weak_bg_fill = Color32::from_rgb(48, 56, 74);
-            visuals.widgets.active.bg_stroke = Stroke::new(1.0, CYAN);
-            visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
-            visuals.widgets.active.corner_radius = r;
-            visuals.widgets.active.expansion = 0.0;
-
-            visuals.widgets.open.bg_fill = Color32::from_rgb(41, 48, 64);
-            visuals.widgets.open.weak_bg_fill = Color32::from_rgb(39, 45, 60);
-            visuals.widgets.open.bg_stroke = Stroke::new(1.0, CYAN);
-            visuals.widgets.open.fg_stroke = Stroke::new(1.0, Color32::from_rgb(241, 245, 249));
-            visuals.widgets.open.corner_radius = r;
-        } else {
-            visuals.panel_fill = Color32::from_rgb(244, 246, 250);
-            visuals.window_fill = Color32::WHITE;
-            visuals.faint_bg_color = Color32::WHITE;
-            visuals.extreme_bg_color = Color32::from_rgb(235, 239, 246);
-            visuals.code_bg_color = Color32::from_rgb(238, 242, 248);
-            visuals.override_text_color = Some(Color32::from_rgb(17, 24, 39));
-            visuals.weak_text_color = Some(Color32::from_rgb(75, 85, 101));
-            visuals.hyperlink_color = LIGHT_CYAN;
-            visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(203, 213, 225));
-
-            visuals.selection.bg_fill = Color32::from_rgb(214, 238, 252);
-            visuals.selection.stroke = Stroke::new(1.5, LIGHT_CYAN);
-
-            let r = CornerRadius::same(4);
-            visuals.widgets.noninteractive.bg_fill = Color32::WHITE;
-            visuals.widgets.noninteractive.weak_bg_fill = Color32::WHITE;
-            visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, hairline(false));
-            visuals.widgets.noninteractive.fg_stroke =
-                Stroke::new(1.0, Color32::from_rgb(30, 41, 59));
-            visuals.widgets.noninteractive.corner_radius = r;
-
-            visuals.widgets.inactive.bg_fill = Color32::from_rgb(230, 236, 244);
-            visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(233, 238, 246);
-            visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(203, 212, 226));
-            visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(17, 24, 39));
-            visuals.widgets.inactive.corner_radius = r;
-            visuals.widgets.inactive.expansion = 0.0;
-
-            visuals.widgets.hovered.bg_fill = Color32::from_rgb(218, 227, 238);
-            visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(222, 230, 241);
-            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(148, 163, 184));
-            visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::from_rgb(15, 23, 42));
-            visuals.widgets.hovered.corner_radius = r;
-            visuals.widgets.hovered.expansion = 0.0;
-
-            visuals.widgets.active.bg_fill = Color32::from_rgb(204, 217, 234);
-            visuals.widgets.active.weak_bg_fill = Color32::from_rgb(209, 221, 236);
-            visuals.widgets.active.bg_stroke = Stroke::new(1.0, LIGHT_CYAN);
-            visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::from_rgb(15, 23, 42));
-            visuals.widgets.active.corner_radius = r;
-            visuals.widgets.active.expansion = 0.0;
-
-            visuals.widgets.open.bg_fill = Color32::from_rgb(220, 229, 240);
-            visuals.widgets.open.weak_bg_fill = Color32::from_rgb(224, 232, 242);
-            visuals.widgets.open.bg_stroke = Stroke::new(1.0, LIGHT_CYAN);
-            visuals.widgets.open.fg_stroke = Stroke::new(1.0, Color32::from_rgb(15, 23, 42));
-            visuals.widgets.open.corner_radius = r;
+        let normal = color([34, 41, 50], [244, 247, 250]);
+        let hovered = color([45, 54, 66], [228, 236, 241]);
+        let pressed = color([49, 65, 73], [215, 233, 235]);
+        let w = &mut v.widgets;
+        for (state, fill, border, weight) in [
+            (&mut w.noninteractive, v.faint_bg_color, edge, 1.0),
+            (
+                &mut w.inactive,
+                normal,
+                color([56, 65, 77], [196, 207, 217]),
+                1.0,
+            ),
+            (
+                &mut w.hovered,
+                hovered,
+                color([105, 128, 144], [118, 141, 158]),
+                1.5,
+            ),
+            (&mut w.active, pressed, accent, 1.5),
+            (&mut w.open, hovered, accent, 1.0),
+        ] {
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
+            state.bg_stroke = Stroke::new(1.0, border);
+            state.fg_stroke = Stroke::new(weight, ink);
+            state.corner_radius = CornerRadius::same(6);
+            state.expansion = 0.0;
         }
     });
 }
 
-/// Crisp vector navigation icons painted directly on the GPU (zero assets).
 #[derive(Clone, Copy)]
 pub enum NavIcon {
     Voice,
@@ -211,20 +198,16 @@ pub fn paint_nav_icon(painter: &egui::Painter, center: Pos2, icon: NavIcon, colo
     }
 }
 
-/// Minimal brand emblem for the sidebar header.
+/// A five-bar signal mark, scaled to the available header height.
 pub fn paint_brand_mark(painter: &egui::Painter, rect: Rect, accent: Color32) {
-    painter.rect_filled(rect, CornerRadius::same(6), accent.gamma_multiply(0.16));
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(6),
-        Stroke::new(1.0, accent.gamma_multiply(0.45)),
-        StrokeKind::Inside,
-    );
-    let c = rect.center();
-    for (dx, h) in [(-4.2, 5.0), (-1.4, 11.0), (1.4, 8.0), (4.2, 4.5)] {
-        painter.line_segment(
-            [c + Vec2::new(dx, -h * 0.5), c + Vec2::new(dx, h * 0.5)],
-            Stroke::new(1.8, accent),
+    painter.rect_filled(rect, 7.0, accent);
+    let unit = rect.width() / 24.0;
+    for (i, height) in [5., 11., 16., 9., 5.].into_iter().enumerate() {
+        let center = rect.center() + Vec2::new((i as f32 - 2.0) * 3.55 * unit, 0.);
+        painter.rect_filled(
+            Rect::from_center_size(center, Vec2::new(2., height) * unit),
+            1.0,
+            Color32::from_rgb(13, 40, 40),
         );
     }
 }
@@ -361,8 +344,35 @@ pub fn scroll_on_focus(response: &Response) {
     }
 }
 
-/// A full-width panel with an accent bar, a title, optional content on the
-/// right of the title row, and a body.
+/// Keep the same widget hierarchy and keyboard order when a workspace
+/// changes from adjacent columns to stacked sections.
+pub fn workspace<T>(
+    ui: &mut egui::Ui,
+    state: &mut T,
+    left_width: f32,
+    left: impl FnOnce(&mut T, &mut egui::Ui),
+    right: impl FnOnce(&mut T, &mut egui::Ui),
+) {
+    let area = ui.available_rect_before_wrap();
+    let split = area.width() >= 848.;
+    let gap = if split { 16.0 } else { 10.0 };
+    let mut a = area;
+    let mut b = area;
+    if split {
+        a.max.x = area.left() + left_width;
+        b.min.x = a.right() + gap;
+    }
+    let mut first = ui.new_child(egui::UiBuilder::new().id_salt("first").max_rect(a));
+    left(state, &mut first);
+    if !split {
+        b.min.y = first.min_rect().bottom() + gap;
+    }
+    let mut second = ui.new_child(egui::UiBuilder::new().id_salt("second").max_rect(b));
+    right(state, &mut second);
+    ui.advance_cursor_after_rect(first.min_rect().union(second.min_rect()));
+}
+
+/// Section header with trailing actions and a full-width body.
 pub fn card<R>(
     ui: &mut egui::Ui,
     title: &str,
@@ -371,6 +381,7 @@ pub fn card<R>(
     body: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     let visuals = ui.visuals().clone();
+    let roomy = ui.ctx().content_rect().width() >= 900.;
     Frame::new()
         .fill(visuals.faint_bg_color)
         .stroke(Stroke::new(
@@ -378,44 +389,44 @@ pub fn card<R>(
             visuals.widgets.noninteractive.bg_stroke.color,
         ))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 10))
+        .inner_margin(if roomy {
+            Margin::symmetric(16, 14)
+        } else {
+            Margin::symmetric(12, 10)
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let (bar, _) = ui.allocate_exact_size(Vec2::new(3.0, 13.0), Sense::hover());
-                ui.painter().rect_filled(bar, 1.5, accent);
                 ui.label(
                     egui::RichText::new(title)
-                        .strong()
-                        .size(12.0)
+                        .font(heading(ui, if roomy { 12.5 } else { 12. }))
+                        .extra_letter_spacing(0.6)
                         .color(text_color(ui, accent)),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), header_right);
             });
-            ui.add_space(6.0);
+            ui.add_space(if roomy { 9.0 } else { 5.0 });
             body(ui)
         })
         .inner
 }
 
-/// A small rounded status badge with balanced horizontal padding and subtle border.
+/// An inline status with a colored indicator and text.
 pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     let foreground = text_color(ui, color);
     let galley =
         ui.painter()
             .layout_no_wrap(text.to_owned(), FontId::proportional(11.0), foreground);
-    let size = galley.size() + Vec2::new(22.0, 6.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let radius = CornerRadius::same((size.y * 0.5).round() as u8);
+    let size = galley.size() + Vec2::new(16.0, 6.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
     let painter = ui.painter();
-    painter.rect(
-        rect,
-        radius,
-        color.gamma_multiply(if ui.visuals().dark_mode { 0.14 } else { 0.12 }),
-        Stroke::new(1.0, color.gamma_multiply(0.32)),
-        StrokeKind::Inside,
+    painter.circle_filled(
+        Pos2::new(rect.left() + 6.0, rect.center().y),
+        3.0,
+        foreground,
     );
-    painter.circle_filled(Pos2::new(rect.left() + 8.5, rect.center().y), 2.5, color);
     painter.galley(
         Pos2::new(rect.left() + 14.5, rect.center().y - galley.size().y / 2.0),
         galley,

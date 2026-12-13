@@ -838,6 +838,13 @@ impl Engine {
         dst.extend_from_slice(back);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_meter_levels_for_test(&self, mic: f32, mix: f32, prob: f32) {
+        set_f32(&self.stats.mic_peak, mic);
+        set_f32(&self.stats.out_peak, mix);
+        set_f32(&self.stats.prob, prob);
+    }
+
     pub fn stats(&self) -> StatsSnapshot {
         StatsSnapshot {
             mic_peak: get_f32(&self.stats.mic_peak),

@@ -16,7 +16,7 @@ use crate::config::Settings;
 use crate::engine::ScopeFrame;
 
 #[cfg(windows)]
-const DEFAULT_MIC_HELP: &str = "In Discord: leave Voice & Video > Input Device on Default";
+const DEFAULT_MIC_HELP: &str = "Leave Discord’s input device on Default.";
 #[cfg(not(windows))]
 const DEFAULT_MIC_HELP: &str = "Make OpenMic Microphone my default mic while running";
 
@@ -259,9 +259,11 @@ fn native_helper_text_and_links_remain_readable_when_the_system_theme_changes() 
                     egui::ThemePreference::System
                 );
                 let output = output.unwrap();
-                assert_text_contrast(&output, "Clean voice. Instant sounds. Fully local.");
+                assert_text_contrast(&output, "MIX");
                 let labels: &[&str] = match page {
                     super::Page::Voice => &[
+                        "VOICE FX",
+                        "Reset FX",
                         "Microphone",
                         "Processed output",
                         "Monitor output",
@@ -273,7 +275,7 @@ fn native_helper_text_and_links_remain_readable_when_the_system_theme_changes() 
                     ],
                     super::Page::Soundboard => &[
                         "Drop audio files to add clips. Click a pad to play, pause or resume.",
-                        "Click a name to rename; drag to reorder.",
+                        "On strip",
                         "Clips only",
                         "WAV",
                     ],
@@ -290,7 +292,7 @@ fn native_helper_text_and_links_remain_readable_when_the_system_theme_changes() 
                         "Bypass processing",
                         "Stop all clips",
                         "Speech to text",
-                        "Soundboard pads get their own hotkeys: right-click a pad.",
+                        "Use Edit on a sound pad to set its hotkey.",
                         "Click the version number at the top to check now.",
                     ],
                 };
@@ -670,6 +672,175 @@ pub(super) fn demo_frames() -> Vec<ScopeFrame> {
             }
         })
         .collect()
+}
+
+#[test]
+#[ignore = "renders every console workspace at launch size with synthetic audio"]
+fn snapshot_console() {
+    let mut app = App::stopped(Settings {
+        microphone: "USB Microphone".into(),
+        output: "CABLE Input (VB-Audio Virtual Cable)".into(),
+        monitor_output: "Studio Headphones".into(),
+        sounds: [
+            "Applause",
+            "Rimshot",
+            "Air horn",
+            "Intro",
+            "Crickets",
+            "Drum roll",
+            "Bell",
+            "Outro",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            use crate::config::PadColor::*;
+            let mut pad = crate::config::Pad::new(format!("C:/clips/{n}.mp3").into());
+            pad.starred = i < 3;
+            pad.color = [Mint, Violet, Rose, Sky, Gold, Violet, Gold, Sky][i];
+            if i < 3 {
+                pad.hotkey = Some(format!("Ctrl+{}", i + 1));
+            }
+            pad
+        })
+        .collect(),
+        ..Default::default()
+    });
+    app.inputs = vec![app.settings.microphone.clone()];
+    app.outputs = vec![
+        app.settings.output.clone(),
+        app.settings.monitor_output.clone(),
+    ];
+    app.settings.setup.discord = true;
+    app.settings.setup.tested = true;
+    let size = egui::vec2(1100., 780.);
+    snapshot(
+        &mut App::stopped(Settings::default()),
+        "console-setup",
+        size,
+        1.15,
+        true,
+    );
+    snapshot(&mut app, "console-idle", size, 1.15, true);
+    app.engine = Some(crate::engine::Engine::for_test());
+    app.engine
+        .as_ref()
+        .unwrap()
+        .set_meter_levels_for_test(0.13, 0.31, 0.87);
+    app.demo_frames = demo_frames();
+    {
+        use crate::dsp::effects::{Filter, Space, Voice, VoiceEffects};
+        app.settings.effects = VoiceEffects {
+            voice: Voice::Deep,
+            filter: Filter::Warm,
+            space: Space::Room,
+            mix: 0.8,
+        };
+        snapshot(&mut app, "voice-effects", size, 1.15, true);
+        snapshot(
+            &mut app,
+            "voice-effects-light",
+            egui::vec2(760., 620.),
+            1.,
+            false,
+        );
+        app.settings.bypass = true;
+        snapshot(
+            &mut app,
+            "voice-effects-compact",
+            egui::vec2(700., 480.) / 1.5,
+            1.5,
+            true,
+        );
+        app.settings.bypass = false;
+        app.settings.effects = VoiceEffects::default();
+    }
+    snapshot(&mut app, "console-light", size, 1.15, false);
+    snapshot(
+        &mut app,
+        "console-compact",
+        egui::vec2(700., 420.) / 1.5,
+        1.5,
+        true,
+    );
+    app.settings.hotkeys.mute = Some("Ctrl+Alt+M".into());
+    app.settings.hotkeys.dictate = Some("Ctrl+Alt+D".into());
+    for page in super::Page::ALL {
+        app.page = page;
+        if page == super::Page::Soundboard {
+            let key = super::clip_key(&app.settings.sounds[0].path);
+            app.playing.push(key);
+            app.pad_progress.insert(
+                key,
+                crate::dsp::ClipProgress {
+                    key,
+                    fraction: 0.42,
+                    paused: false,
+                    duration: 3.2,
+                },
+            );
+            snapshot(&mut app, "board-light", size, 1.15, false);
+            app.settings.large_pads = true;
+            snapshot(&mut app, "board-large", size, 1.15, true);
+            app.settings.large_pads = false;
+            app.pad_view = super::sound_tab::PadView::Starred;
+            snapshot(&mut app, "board-pinned", size, 1.15, true);
+            let paused = super::clip_key(&app.settings.sounds[2].path);
+            app.pad_progress.insert(
+                paused,
+                crate::dsp::ClipProgress {
+                    key: paused,
+                    fraction: 0.7,
+                    paused: true,
+                    duration: 8.4,
+                },
+            );
+            app.pad_view = super::sound_tab::PadView::Active;
+            snapshot(&mut app, "board-active", egui::vec2(720., 560.), 1.0, true);
+            app.pad_progress.remove(&paused);
+            app.pad_view = super::sound_tab::PadView::All;
+            snapshot(
+                &mut app,
+                "board-compact",
+                egui::vec2(700., 540.) / 1.5,
+                1.5,
+                true,
+            );
+        }
+        if page == super::Page::Record {
+            snapshot(&mut app, "console-record-idle", size, 1.15, true);
+            let samples: Vec<_> = (0..480_000)
+                .map(|i| {
+                    let x = i as f32 / 48000.;
+                    (x * 315.).sin() * (x * 4.3).sin().powi(4) * 0.32
+                })
+                .collect();
+            app.recorder = Some(crate::record::Recorder::from_samples_for_test(&samples));
+            app.record_status = ("Recording…".into(), super::RED);
+            snapshot(&mut app, "console-capture", size, 1.15, true);
+            app.take = app
+                .recorder
+                .take()
+                .unwrap()
+                .finish()
+                .unwrap()
+                .map(std::sync::Arc::new);
+            app.record_name = "Mic check".into();
+            app.record_status = ("Take ready".into(), super::GREEN);
+        }
+        if page == super::Page::Dictation {
+            app.take = None;
+            app.last_dictation =
+                "The mic check sounds good. Let’s start with the first question.".into();
+        }
+        snapshot(
+            &mut app,
+            &format!("console-{}", page.title().to_lowercase()),
+            size,
+            1.15,
+            true,
+        );
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@
 //! preset (click for the next one) and a button to expand back to the full
 //! window. Buttons are as wide as their names, and pads come first: when the
 //! strip is too narrow, the preset goes first and the pads scroll. Drag the
-//! strip to move it and its right edge to resize it, down to just the microphone.
+//! dots beside the microphone to move the strip, or its right edge to resize.
 
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, ResizeDirection, Sense, Stroke,
@@ -29,6 +29,8 @@ const BUTTON_PADDING: f32 = 8.0;
 const MAX_NAME: usize = 18;
 /// The right-edge strip that resizes it.
 const GRIP: f32 = 6.0;
+/// A dedicated spot to grab without hitting a microphone or pad button.
+const MOVE_WIDTH: f32 = 18.0;
 /// Output above this counts as your voice going out.
 const SPEAKING_DB: f32 = -45.0;
 /// Window title of the strip. Windows finds the same window with `FindWindowW`,
@@ -66,6 +68,7 @@ pub(super) struct StripPad {
     pub key: u64,
     pub index: usize,
     pub name: String,
+    pub color: config::PadColor,
     pub playing: bool,
     pub paused: bool,
     pub loading: bool,
@@ -111,7 +114,8 @@ fn button_width(text_width: f32) -> f32 {
 /// A strip just wide enough for the microphone, every button and expand.
 fn fitting_width(pads: &[f32], preset: f32) -> f32 {
     let buttons: f32 = pads.iter().map(|w| w + GAP).sum::<f32>() + preset;
-    (HEIGHT + GAP + buttons + GAP + EXPAND_WIDTH + GRIP + 6.0).clamp(MIN_WIDTH, MAX_WIDTH)
+    (HEIGHT + MOVE_WIDTH + GAP + buttons + GAP + EXPAND_WIDTH + GRIP + 6.0)
+        .clamp(MIN_WIDTH, MAX_WIDTH)
 }
 
 /// Puts the strip where the user left it, once. Re-sending the
@@ -214,6 +218,7 @@ impl App {
                     let key = super::clip_key(&pad.path);
                     StripPad {
                         key,
+                        color: pad.color,
                         index: i,
                         name: pad.display_name(),
                         playing: self.playing.contains(&key),
@@ -268,21 +273,16 @@ impl App {
             builder,
             |ui, _| {
                 let info = ui.ctx().input(|i| i.viewport().clone());
-                let (place, record) =
-                    placement.step(saved, info.outer_rect, info.native_pixels_per_point);
+                // egui reports viewport coordinates in points including UI zoom.
+                let scale = ui.ctx().pixels_per_point();
+                let (place, record) = placement.step(saved, info.outer_rect, Some(scale));
                 if let Some(pos) = place {
                     ui.ctx()
                         .send_viewport_cmd(ViewportCommand::OuterPosition(pos));
                 }
                 let actions = draw(ui, meter, &strip);
                 let seen = record
-                    .then(|| {
-                        Some((
-                            info.outer_rect?.min,
-                            info.native_pixels_per_point?,
-                            info.inner_rect?.width(),
-                        ))
-                    })
+                    .then(|| Some((info.outer_rect?.min, scale, info.inner_rect?.width())))
                     .flatten();
                 (actions, seen)
             },
@@ -420,8 +420,35 @@ fn text_width(ctx: &egui::Context, text: &str) -> f32 {
     })
 }
 
+/// A floating window may not have focus on the first drag. On Windows the
+/// backend drops StartDrag in that case. Sample the pointer in screen pixels
+/// so moving the window itself never counts as another pointer movement.
+#[cfg(windows)]
+fn screen_pointer() -> Option<Pos2> {
+    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    let mut pos = POINT::default();
+    // SAFETY: GetCursorPos writes into the supplied local POINT.
+    unsafe { GetCursorPos(&mut pos) }.ok()?;
+    Some(Pos2::new(pos.x as f32, pos.y as f32))
+}
+
+#[cfg(not(windows))]
+fn screen_pointer() -> Option<Pos2> {
+    // Let the compositor handle placement, including on Wayland.
+    None
+}
+
 /// Draw the strip filling `ui`, and report clicks.
 pub(super) fn draw(ui: &mut egui::Ui, meter: Meter, strip: &Strip) -> Vec<Action> {
+    draw_with_pointer(ui, meter, strip, screen_pointer)
+}
+
+fn draw_with_pointer(
+    ui: &mut egui::Ui,
+    meter: Meter,
+    strip: &Strip,
+    pointer_px: impl FnOnce() -> Option<Pos2>,
+) -> Vec<Action> {
     let mut actions = Vec::new();
     let rect = ui.max_rect();
     let visuals = ui.visuals().clone();
@@ -429,16 +456,13 @@ pub(super) fn draw(ui: &mut egui::Ui, meter: Meter, strip: &Strip) -> Vec<Action
     ui.painter().rect(
         rect,
         CornerRadius::ZERO,
-        crate::widgets::sidebar_fill(dark),
+        crate::widgets::strip_fill(dark),
         Stroke::new(1.0, crate::widgets::hairline(dark)),
         StrokeKind::Inside,
     );
 
     // Dragging anywhere moves it; a double-click expands the window.
     let body = ui.interact(rect, ui.id().with("meter"), Sense::CLICK | Sense::DRAG);
-    if body.drag_started() {
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-    }
     if body.double_clicked() {
         actions.push(Action::Expand);
     }
@@ -459,7 +483,7 @@ pub(super) fn draw(ui: &mut egui::Ui, meter: Meter, strip: &Strip) -> Vec<Action
     mic.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), mic_name)
     });
-    hover_details(ui, &mic, mic_name.to_owned());
+    hover_details(ui, &mic, format!("{mic_name}\nDrag to move the strip"));
     if mic.clicked() {
         actions.push(Action::ToggleMute);
     }
@@ -499,6 +523,38 @@ pub(super) fn draw(ui: &mut egui::Ui, meter: Meter, strip: &Strip) -> Vec<Action
         right = expand.left() - GAP;
     }
 
+    // Leave the original mic-only width usable. At that size the microphone
+    // itself is still a drag surface, with the resize edge kept separate.
+    let mut left = mic_rect.right();
+    if right - left >= MOVE_WIDTH {
+        let handle = Rect::from_min_size(
+            Pos2::new(left, rect.top()),
+            Vec2::new(MOVE_WIDTH, rect.height()),
+        );
+        let grab = ui
+            .interact(handle, ui.id().with("move-handle"), Sense::hover())
+            .on_hover_cursor(CursorIcon::Grab);
+        hover_details(ui, &grab, "Drag to move the strip".into());
+        let color = if grab.hovered() {
+            ui.painter().rect_filled(
+                handle.shrink2(Vec2::new(1., 4.)),
+                4.,
+                visuals.widgets.hovered.weak_bg_fill,
+            );
+            visuals.selection.stroke.color
+        } else {
+            visuals.weak_text_color()
+        };
+        for x in [-2.5, 2.5] {
+            for y in [-5., 0., 5.] {
+                ui.painter()
+                    .circle_filled(handle.center() + Vec2::new(x, y), 1.25, color);
+            }
+        }
+        left = handle.right();
+    }
+    left += GAP;
+
     // Pads first, as wide as their names; scroll them when they don't fit.
     // The microphone, expand button and resize edge stay outside the scroll area.
     let names: Vec<String> = strip.pads.iter().map(StripPad::label).collect();
@@ -511,7 +567,6 @@ pub(super) fn draw(ui: &mut egui::Ui, meter: Meter, strip: &Strip) -> Vec<Action
                 .x,
         )
     };
-    let left = mic_rect.right() + GAP;
     let pads_width = (right - left).max(0.0);
     let widths: Vec<f32> = names.iter().map(|n| measure(n).min(pads_width)).collect();
     let preset_width = measure(&preset_name);
@@ -613,7 +668,7 @@ pub(super) fn draw(ui: &mut egui::Ui, meter: Meter, strip: &Strip) -> Vec<Action
     let grip = ui
         .interact(grip_rect, ui.id().with("resize"), Sense::DRAG)
         .on_hover_cursor(CursorIcon::ResizeHorizontal);
-    if grip.drag_started() {
+    if grip.drag_started_by(egui::PointerButton::Primary) {
         ui.ctx()
             .send_viewport_cmd(ViewportCommand::BeginResize(ResizeDirection::East));
     }
@@ -628,6 +683,28 @@ pub(super) fn draw(ui: &mut egui::Ui, meter: Meter, strip: &Strip) -> Vec<Action
                 ],
                 stroke,
             );
+        }
+    }
+    if body.dragged_by(egui::PointerButton::Primary) {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        // Keep the point originally grabbed under the pointer, even when the
+        // strip crosses to a monitor with a different scale.
+        if let Some(anchor) = ui.input(|i| i.pointer.press_origin())
+            && let Some(cursor) = pointer_px()
+        {
+            let scale = ui.ctx().pixels_per_point();
+            let target = (cursor - (anchor.to_vec2() * scale).round()) / scale;
+            let moved = ui.input(|i| {
+                i.viewport()
+                    .outer_rect
+                    .is_none_or(|r| (target - r.min).abs().max_elem() * scale >= 0.5)
+            });
+            if moved {
+                ui.ctx()
+                    .send_viewport_cmd(ViewportCommand::OuterPosition(target));
+            }
+        } else if body.drag_started() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
     }
     actions
@@ -813,6 +890,11 @@ fn pad_button(
         button = button
             .fill(RED.gamma_multiply(0.18))
             .stroke(Stroke::new(1.0, RED));
+    } else if pad.color != config::PadColor::Mint {
+        let color = super::sound_tab::pad_color(pad.color);
+        button = button
+            .fill(color.gamma_multiply(0.12))
+            .stroke(Stroke::new(1., color.gamma_multiply(0.7)));
     }
     let (action, hint) = if pad.loading {
         ("Cancel loading", "Loading… Click to cancel")
@@ -935,6 +1017,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, n)| StripPad {
                     key: i as u64,
+                    color: config::PadColor::default(),
                     index: i,
                     name: n.to_string(),
                     playing: false,
@@ -1042,7 +1125,14 @@ mod tests {
         assert!(long.width() > 3.0 * short.width());
         // The second pad starts right after the first one's short button.
         assert!(
-            long.left() < HEIGHT + GAP + button_width(short.width()) + GAP + BUTTON_PADDING + 4.0,
+            long.left()
+                < HEIGHT
+                    + MOVE_WIDTH
+                    + GAP
+                    + button_width(short.width())
+                    + GAP
+                    + BUTTON_PADDING
+                    + 4.0,
             "{short:?} {long:?}"
         );
         let (texts, _) = run(
@@ -2853,6 +2943,14 @@ mod tests {
             .1
             .center();
         for (dark, theme) in [(true, "dark"), (false, "light")] {
+            let mut handle_preview = StripPreview(strip(&["Applause", "Bell"]), Meter::Live(-20.0));
+            super::super::snapshot::snapshot(
+                &mut handle_preview,
+                &format!("strip-move-{theme}"),
+                Vec2::new(286.0, HEIGHT),
+                2.0,
+                dark,
+            );
             // The horn is playing, but the mic itself is quiet.
             let mut preview = StripPreview(s.clone(), Meter::Live(-60.0));
             for (width, name) in [(600.0, "strip-playback"), (200.0, "strip-playback-narrow")] {
@@ -3059,7 +3157,7 @@ mod tests {
                 ..Default::default()
             };
             let output = ctx.run_ui(input, |ui| {
-                actions.extend(draw(ui, Meter::Live(-20.0), strip))
+                actions.extend(draw_with_pointer(ui, Meter::Live(-20.0), strip, || None))
             });
             commands.extend(
                 output
@@ -3073,6 +3171,11 @@ mod tests {
 
     #[test]
     fn dragging_moves_even_from_the_microphone_and_the_edge_resizes() {
+        let handle = Pos2::new(HEIGHT + MOVE_WIDTH * 0.5, HEIGHT * 0.5);
+        let (commands, actions) = drag(handle, handle + Vec2::new(90.0, -50.0));
+        assert!(commands.contains(&ViewportCommand::StartDrag));
+        assert!(actions.is_empty());
+
         let (commands, actions) = drag(Pos2::new(17.0, 17.0), Pos2::new(60.0, 20.0));
         assert!(
             commands.contains(&ViewportCommand::StartDrag),
@@ -3095,7 +3198,7 @@ mod tests {
         );
 
         let (commands, actions) = drag_strip(
-            Pos2::new(55.0, 17.0),
+            Pos2::new(75.0, 17.0),
             Pos2::new(85.0, 20.0),
             &strip(&["one", "two", "three", "four", "last"]),
         );
@@ -3109,6 +3212,158 @@ mod tests {
                 .any(|command| matches!(command, ViewportCommand::BeginResize(_)))
         );
         assert!(actions.is_empty(), "dragging a pad does not trigger it");
+    }
+
+    #[test]
+    fn dragging_an_unfocused_strip_keeps_the_grab_point_and_stops_on_release() {
+        use egui::{Event, PointerButton};
+        let strip = strip(&["one", "two", "three"]);
+        let handle = HEIGHT + MOVE_WIDTH * 0.5;
+        for (width, x) in [
+            (DEFAULT_WIDTH, handle),
+            (DEFAULT_WIDTH, 17.),
+            (DEFAULT_WIDTH, 74.),
+            (MIN_WIDTH, 17.),
+        ] {
+            let ctx = egui::Context::default();
+            let anchor = Pos2::new(x, 16.);
+            let frame = |events, scale, origin, cursor| {
+                let size = Vec2::new(width, HEIGHT);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    events,
+                    focused: false,
+                    ..Default::default()
+                };
+                let info = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+                info.native_pixels_per_point = Some(scale);
+                info.outer_rect = Some(Rect::from_min_size(origin, size));
+                info.focused = Some(false);
+                let output = ctx.run_ui(input, |ui| {
+                    let actions = draw_with_pointer(ui, Meter::Muted, &strip, || Some(cursor));
+                    assert!(
+                        actions.is_empty(),
+                        "unexpected action at {anchor:?}: {actions:?}"
+                    );
+                });
+                let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+                assert!(!commands.iter().any(|c| matches!(
+                    c,
+                    ViewportCommand::StartDrag | ViewportCommand::BeginResize(_)
+                )));
+                let positions = commands
+                    .iter()
+                    .filter_map(|c| match c {
+                        ViewportCommand::OuterPosition(p) => Some(*p),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                (output.platform_output.cursor_icon, positions)
+            };
+            let button = |pressed| Event::PointerButton {
+                pos: anchor,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let start = Pos2::new(300., 200.);
+            let point = start + anchor.to_vec2();
+            frame(vec![], 1., start, point);
+            let (cursor, moves) = frame(vec![Event::PointerMoved(anchor)], 1., start, point);
+            if x == handle {
+                assert_eq!(cursor, CursorIcon::Grab);
+            }
+            assert!(moves.is_empty());
+            assert!(frame(vec![button(true)], 1., start, point).1.is_empty());
+            let delta = Vec2::new(-70., -42.);
+            let (cursor, moves) = frame(
+                vec![Event::PointerMoved(anchor + delta)],
+                1.,
+                start,
+                point + delta,
+            );
+            assert_eq!(cursor, CursorIcon::Grabbing);
+            assert_eq!(moves, [start + delta]);
+            // Repainting under a stationary pointer must not accumulate offsets.
+            assert!(
+                frame(
+                    vec![Event::PointerMoved(anchor)],
+                    1.,
+                    start + delta,
+                    point + delta
+                )
+                .1
+                .is_empty()
+            );
+            let target = Pos2::new(-320., 90.);
+            let pointer = target * 1.5 + (anchor.to_vec2() * 1.5).round();
+            assert_eq!(
+                frame(
+                    vec![Event::PointerMoved(anchor + delta)],
+                    1.5,
+                    start + delta,
+                    pointer
+                )
+                .1,
+                [target]
+            );
+            assert!(
+                frame(vec![button(false)], 1.5, target, pointer)
+                    .1
+                    .is_empty()
+            );
+            assert!(
+                frame(
+                    vec![Event::PointerMoved(anchor + delta)],
+                    1.5,
+                    target,
+                    pointer + delta
+                )
+                .1
+                .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn strip_position_is_remembered_in_pixels_while_pinned_or_collapsed() {
+        for collapsed in [true, false] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.zoom_factor = 1.25);
+            let mut app = App::stopped(Settings {
+                collapsed,
+                always_show_strip: !collapsed,
+                strip_width: Some(DEFAULT_WIDTH),
+                ..Default::default()
+            });
+            app.hidden = collapsed;
+            let size = Vec2::new(DEFAULT_WIDTH, HEIGHT);
+            for n in 0..=SETTLE_FRAMES + 2 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let info = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+                info.native_pixels_per_point = Some(1.5);
+                info.outer_rect = Some(Rect::from_min_size(Pos2::new(80., 48.), size));
+                info.inner_rect = info.outer_rect;
+                let output = ctx.run_ui(input, |ui| app.show_overlay(ui.ctx()));
+                assert!(
+                    !output
+                        .viewport_output
+                        .values()
+                        .flat_map(|v| &v.commands)
+                        .any(|c| matches!(c, ViewportCommand::OuterPosition(_)))
+                );
+                if n <= SETTLE_FRAMES {
+                    assert_eq!(app.settings.overlay_position, None);
+                }
+            }
+            assert_eq!(app.settings.overlay_position, Some([150, 90]));
+            assert_eq!(app.settings.strip_width, Some(DEFAULT_WIDTH));
+            assert!(app.dirty_since.is_some());
+            assert_eq!(app.hidden, collapsed);
+        }
     }
 
     #[test]

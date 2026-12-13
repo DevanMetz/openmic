@@ -265,20 +265,24 @@ impl App {
         self.prune_clip_loads();
     }
 
+    fn cancel_pad_playback(&mut self, path: &Path) {
+        if let Some(pending) = &mut self.clip_loads {
+            for request in &mut pending.requests {
+                if request.path == path {
+                    request.play = false;
+                }
+            }
+        }
+        self.prune_clip_loads();
+    }
+
     /// Card and strip clicks cancel a pending load, or pause/resume playback.
     pub(super) fn toggle_clip(&mut self, index: usize, ctx: &egui::Context) {
         let Some(pad) = self.settings.sounds.get(index).cloned() else {
             return;
         };
         if self.clip_loading(&pad.path) {
-            if let Some(pending) = &mut self.clip_loads {
-                for request in &mut pending.requests {
-                    if request.path == pad.path {
-                        request.play = false;
-                    }
-                }
-            }
-            self.prune_clip_loads();
+            self.cancel_pad_playback(&pad.path);
             self.sound_status = (format!("Cancelled · {}", pad.display_name()), MUTED);
             return;
         }
@@ -445,6 +449,17 @@ impl App {
         }
     }
 
+    /// A pad may still be decoding a replacement while its previous take plays.
+    /// Cancel just that play request and preserve the trim editor's decoder.
+    pub(super) fn stop_pad(&mut self, path: &Path) {
+        self.cancel_pad_playback(path);
+        if let Some(engine) = &self.engine {
+            engine.stop_sound(clip_key(path));
+        }
+        self.sync_clip_progress();
+        self.sound_status = ("Ready".into(), MUTED);
+    }
+
     pub(super) fn stop_clips(&mut self) {
         self.cancel_pending_playback(None);
         if let Some(engine) = &self.engine {
@@ -469,6 +484,19 @@ mod tests {
             .unwrap();
         take.save_wav(&path).unwrap();
         path
+    }
+
+    // Walk the board once, including filters and any contextual playback actions.
+    fn board_tab_stops(output: &egui::FullOutput) -> usize {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.supports_action(egui::accesskit::Action::Focus))
+            .count()
     }
 
     fn app_with(paths: &[PathBuf]) -> App {
@@ -587,6 +615,165 @@ mod tests {
     }
 
     #[test]
+    fn stopping_one_pad_leaves_other_playheads_and_pending_loads_alone() {
+        let paths = ["a.wav", "b.wav", "c.wav"].map(PathBuf::from);
+        let mut app = app_with(&paths);
+        let samples = Arc::new(vec![0.; 4800]);
+        for path in &paths[..2] {
+            let mut clip = Clip::new(clip_key(path), samples.clone(), 1.);
+            clip.pos = 1400;
+            clip.paused = path == &paths[1];
+            app.engine.as_ref().unwrap().play_sound(clip, true);
+        }
+        app.sync_clip_progress();
+        let other = app.pad_progress[&clip_key(&paths[1])];
+        let (_done, cancel) = delayed(&mut app, &paths);
+        app.stop_pad(&paths[0]);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!app.clip_loading(&paths[0]));
+        assert!(app.clip_loading(&paths[2]));
+        assert!(app.playing.is_empty());
+        assert_eq!(app.engine.as_ref().unwrap().clip_progress(), [other]);
+        assert_eq!(app.pad_progress.len(), 1);
+        app.stop_pad(&paths[1]);
+        assert!(app.pad_progress.is_empty());
+        assert!(app.clip_loading(&paths[2]));
+        assert_eq!(app.settings.sounds.len(), 3);
+        assert!(app.dirty_since.is_none());
+    }
+
+    #[test]
+    fn search_on_small_boards_finds_hotkeys_and_down_focuses_without_playing() {
+        let mut app = app_with(&["bell.wav".into(), "second.wav".into()]);
+        app.settings.sounds[1].hotkey = Some("Ctrl+Alt+R".into());
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        draw_board(&mut app, &ctx, vec![]);
+        draw_board(
+            &mut app,
+            &ctx,
+            vec![key(egui::Key::F, egui::Modifiers::COMMAND)],
+        );
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new("soundboard-search"))));
+        let output = draw_board(&mut app, &ctx, vec![egui::Event::Text("ALT+r".into())]);
+        let tree = output.platform_output.accesskit_update.unwrap();
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Play bell"))
+        );
+        let target = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Play second"))
+            .unwrap()
+            .0;
+        draw_board(
+            &mut app,
+            &ctx,
+            vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        let tree = draw_board(&mut app, &ctx, vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        assert_eq!(tree.focus, target);
+        assert!(app.playing.is_empty() && app.clip_loads.is_none() && app.dirty_since.is_none());
+    }
+
+    #[test]
+    fn filtered_pad_actions_follow_the_file_and_keep_saved_appearance() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [
+            "bell.wav".into(),
+            wav(dir.path(), "applause.wav"),
+            "horn.wav".into(),
+        ];
+        let mut app = app_with(&paths);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let click_named = |app: &mut App, label: &str| {
+            draw_board(app, &ctx, vec![]);
+            let tree = draw_board(app, &ctx, vec![])
+                .platform_output
+                .accesskit_update
+                .unwrap();
+            let bounds = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .1
+                .bounds()
+                .unwrap();
+            let pos = egui::pos2(
+                (bounds.x0 + bounds.x1) as f32 / 2.,
+                (bounds.y0 + bounds.y1) as f32 / 2.,
+            );
+            for pressed in [true, false] {
+                draw_board(app, &ctx, click(pos, egui::PointerButton::Primary, pressed));
+            }
+        };
+        app.settings.sounds[1].starred = true;
+        click_named(&mut app, "On strip");
+        let tree = draw_board(&mut app, &ctx, vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Play bell"))
+        );
+        click_named(&mut app, "Large pads");
+        assert!(app.settings.large_pads);
+        click_named(&mut app, "Edit applause");
+        finish(&mut app, &ctx);
+        assert!(app.clip_cache.contains_key(&paths[1]));
+        click_named(&mut app, "Violet pad color");
+        assert_eq!(
+            app.strip_contents().pads[0].color,
+            crate::config::PadColor::Violet
+        );
+        let saved: Settings =
+            serde_json::from_value(serde_json::to_value(&app.settings).unwrap()).unwrap();
+        assert!(saved.large_pads);
+        assert_eq!(saved.sounds, app.settings.sounds);
+        egui::Popup::close_all(&ctx);
+        app.close_trim_editor();
+        for path in &paths[..2] {
+            app.engine.as_ref().unwrap().play_sound(
+                Clip::new(clip_key(path), Arc::new(vec![0.; 4800]), 1.),
+                true,
+            );
+        }
+        app.sync_clip_progress();
+        click_named(&mut app, "Active");
+        click_named(&mut app, "Stop applause");
+        assert_eq!(app.playing, [clip_key(&paths[0])]);
+        assert_eq!(app.settings.sounds, saved.sounds);
+        app.reveal_pad(1, &ctx);
+        let tree = draw_board(&mut app, &ctx, vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Play horn"))
+        );
+    }
+
+    #[test]
     fn keyboard_navigation_reveals_the_focused_pad_in_a_long_minimum_size_board() {
         let paths: Vec<_> = (0..33)
             .map(|i| std::path::PathBuf::from(format!("keyboard-clip-{i}.wav")))
@@ -633,7 +820,7 @@ mod tests {
                             &ctx,
                             size,
                             vec![
-                                egui::Event::PointerMoved(egui::pos2(300.0, 55.0)),
+                                egui::Event::PointerMoved(egui::pos2(300.0, 137.0)),
                                 egui::Event::MouseWheel {
                                     unit: egui::MouseWheelUnit::Point,
                                     delta: egui::vec2(0.0, -1000.0),
@@ -647,7 +834,7 @@ mod tests {
                         }
                     }
                     let mut focused = false;
-                    for _ in 0..180 {
+                    for _ in 0..=board_tab_stops(&output) {
                         let output = draw_board_size(
                             &mut app,
                             &ctx,
@@ -764,7 +951,7 @@ mod tests {
                             &ctx,
                             size,
                             vec![
-                                egui::Event::PointerMoved(egui::pos2(300.0, 55.0)),
+                                egui::Event::PointerMoved(egui::pos2(300.0, 137.0)),
                                 egui::Event::MouseWheel {
                                     unit: egui::MouseWheelUnit::Point,
                                     delta: egui::vec2(0.0, -1000.0),
@@ -1046,8 +1233,8 @@ mod tests {
             .map(|i| std::path::PathBuf::from(format!("mouse-clip-{i}.wav")))
             .collect();
         let mut app = app_with(&paths);
-        app.settings.sounds[3].name = Some("visible".into());
-        let path = app.settings.sounds[3].path.clone();
+        app.settings.sounds[2].name = Some("visible".into());
+        let path = app.settings.sounds[2].path.clone();
         let ctx = egui::Context::default();
         let size = egui::vec2(700.0, 420.0);
         for _ in 0..2 {
@@ -1163,6 +1350,7 @@ mod tests {
                 let target = *output
                     .platform_output
                     .accesskit_update
+                    .as_ref()
                     .unwrap()
                     .nodes
                     .iter()
@@ -1171,7 +1359,7 @@ mod tests {
                     .unwrap();
                 let mut events = vec![Vec::new()];
                 let mut focused = false;
-                for _ in 0..180 {
+                for _ in 0..=board_tab_stops(&output) {
                     let tab = vec![egui::Event::Key {
                         key: egui::Key::Tab,
                         physical_key: None,
@@ -2914,7 +3102,7 @@ mod tests {
                         (12, 11, "", "Play clip-10"),
                         (12, 5, "target next", "Play target next"),
                         (12, 5, "target", "Search clips"),
-                        (10, 5, "target", "Play clip-6"),
+                        (10, 5, "target", "Search clips"),
                         (1, 0, "", "Add your first clips"),
                     ] {
                         for activation in ["Enter", "Space", "assistive click", "menu"] {
@@ -3432,7 +3620,7 @@ mod tests {
                                         egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
                                         egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
                                     );
-                                    assert!(rect.top() >= 44.0 && rect.bottom() <= size.y && rect.left() >= 176.0 && rect.right() <= size.x
+                                    assert!(rect.top() >= 44.0 && rect.bottom() <= size.y && rect.left() >= 8.0 && rect.right() <= size.x
                                         && output.shapes.iter().any(|shape| shape.clip_rect.expand(1.0 / zoom).contains_rect(rect)
                                             && matches!(&shape.shape, egui::Shape::Rect(shape) if shape.rect.intersects(rect))), "the focused editor stays visible: {rect:?}");
                                     assert_eq!(
@@ -6095,6 +6283,7 @@ mod tests {
                 let target = *output
                     .platform_output
                     .accesskit_update
+                    .as_ref()
                     .unwrap()
                     .nodes
                     .iter()
@@ -6103,7 +6292,7 @@ mod tests {
                     .unwrap();
                 let mut events = vec![Vec::new()];
                 let mut focused = false;
-                for _ in 0..180 {
+                for _ in 0..=board_tab_stops(&output) {
                     let tab = vec![egui::Event::Key {
                         key: egui::Key::Tab,
                         physical_key: None,
@@ -8011,17 +8200,25 @@ mod tests {
                     CachedClip::read(&path, &AtomicBool::new(false)).unwrap(),
                 );
                 let ctx = egui::Context::default();
+                // Measure in the actual compact layout. A taller viewport
+                // uses a larger transport, placing Edit below the screenshot.
+                let size = egui::vec2(700., 420.);
+                crate::widgets::configure_text_styles(&ctx);
+                draw_board_size(&mut app, &ctx, size, Vec::new());
+                let output = draw_board_size(&mut app, &ctx, size, Vec::new());
                 let (pos, button) = if state == "selection" {
                     (
-                        text_rect(&draw_board(&mut app, &ctx, Vec::new()), "Edit").center(),
+                        text_rect(&output, "Edit").center(),
                         egui::PointerButton::Primary,
                     )
                 } else {
+                    let name = text_rect(&output, "trim");
                     (
-                        pad_icon_position(&mut app, &ctx, "trim"),
+                        egui::pos2(name.left() - 26., name.center().y),
                         egui::PointerButton::Secondary,
                     )
                 };
+                assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains(pos));
                 let events = vec![
                     Vec::new(),
                     click(pos, button, true),
@@ -8031,12 +8228,17 @@ mod tests {
                 let image = super::super::snapshot::snapshot_with_events(
                     &mut app,
                     &format!("trim-{state}-{theme}"),
-                    egui::vec2(700.0, 420.0),
+                    size,
                     1.0,
                     dark,
                     events,
                 );
                 println!("SNAPSHOT {}", image.display());
+                assert_eq!(
+                    app.trim_clip.as_deref(),
+                    Some(path.as_path()),
+                    "the {state} editor opened"
+                );
                 assert_eq!(
                     (app.settings.sounds[0].start, app.settings.sounds[0].end),
                     (start, end)
@@ -8435,7 +8637,7 @@ mod tests {
                 &ctx,
                 board_size,
                 vec![
-                    egui::Event::PointerMoved(egui::pos2(300.0, 55.0)),
+                    egui::Event::PointerMoved(egui::pos2(300.0, 137.0)),
                     egui::Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Point,
                         delta: egui::vec2(0.0, -1000.0),

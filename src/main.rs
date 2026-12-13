@@ -174,9 +174,8 @@ fn main() -> eframe::Result<()> {
     result
 }
 
-/// The layout's natural size, and the smallest the window may get (the
-/// tabs scroll below the natural height).
-const NATURAL_SIZE: (f32, f32) = (760.0, 880.0);
+/// New windows fit the full console. At smaller sizes pages stack and scroll.
+const NATURAL_SIZE: (f32, f32) = (1100.0, 780.0);
 const MIN_SIZE: (f32, f32) = (700.0, 420.0);
 
 /// Fit the saved or natural size to the current screen's work area.
@@ -273,7 +272,7 @@ mod tests {
             fit_window_size(Some([2200.0, 1300.0]), Some([1280.0, 720.0])),
             [1240.0, 680.0]
         );
-        assert_eq!(fit_window_size(None, Some([1024.0, 768.0])), [760.0, 728.0]);
+        assert_eq!(fit_window_size(None, Some([1024.0, 768.0])), [984.0, 728.0]);
         assert_eq!(
             fit_window_size(Some([744.0, 842.0]), Some([1920.0, 1080.0])),
             [744.0, 842.0]

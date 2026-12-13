@@ -24,6 +24,11 @@ fn startup_hint() -> &'static str {
 
 impl App {
     pub(super) fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
+        let half = (ui.available_width() - 16.) * 0.5;
+        widgets::workspace(ui, self, half, Self::draw_hotkeys, Self::draw_general);
+    }
+
+    fn draw_hotkeys(&mut self, ui: &mut egui::Ui) {
         let hotkeys_ok = self.hotkeys.is_some();
         let pending = self.hotkeys.as_ref().is_some_and(|h| h.pending());
         let refused = self.hotkeys.as_ref().is_some_and(|h| h.any_refused());
@@ -68,7 +73,7 @@ impl App {
                         };
                     }
                 }
-                ui.weak("Soundboard pads get their own hotkeys: right-click a pad.");
+                ui.weak("Use Edit on a sound pad to set its hotkey.");
                 if !self.hotkey_status.0.is_empty() {
                     ui.label(
                         RichText::new(&self.hotkey_status.0)
@@ -77,14 +82,18 @@ impl App {
                 }
             },
         );
-        ui.add_space(8.0);
+    }
 
+    fn draw_general(&mut self, ui: &mut egui::Ui) {
         widgets::card(
             ui,
             "GENERAL",
             CYAN,
             |_| {},
             |ui| {
+                if ui.ctx().content_rect().width() >= 900. {
+                    ui.spacing_mut().item_spacing.y = 10.;
+                }
                 let startup = ui.checkbox(&mut self.settings.start_with_windows, startup_label());
                 #[cfg(windows)]
                 let startup = startup.on_hover_text(startup_hint());
@@ -333,14 +342,31 @@ impl App {
     /// Speech to text: the model, how the shortcut works, and the result.
     pub(super) fn draw_dictation_page(&mut self, ui: &mut egui::Ui) {
         let current = self.settings.hotkeys.dictate.clone();
+        let spacious = ui.available_width() >= 720. && ui.ctx().content_rect().height() >= 580.;
+        if spacious {
+            ui.spacing_mut().interact_size.y = 30.;
+            ui.spacing_mut().item_spacing.y = 7.;
+        }
         let dark = ui.visuals().dark_mode;
         egui::Frame::new()
             .fill(ui.visuals().faint_bg_color)
             .stroke(egui::Stroke::new(1.0, widgets::hairline(dark)))
             .corner_radius(10)
-            .inner_margin(egui::Margin::symmetric(12, 7))
+            .inner_margin(if spacious {
+                egui::Margin::symmetric(16, 14)
+            } else {
+                egui::Margin::symmetric(12, 7)
+            })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if spacious {
+                    ui.label(
+                        RichText::new("DICTATION SHORTCUT")
+                            .font(widgets::heading(ui, 12.5))
+                            .extra_letter_spacing(0.6)
+                            .color(widgets::text_color(ui, CYAN)),
+                    );
+                }
                 self.draw_shortcut_row(
                     ui,
                     Binding::Dictate,
@@ -377,6 +403,22 @@ impl App {
                 self.draw_speech_card(ui);
             },
         );
+        if spacious
+            && self.last_dictation.is_empty()
+            && self.dictating.is_none()
+            && !self.dictation.busy()
+        {
+            ui.add_space(8.);
+            widgets::card(
+                ui,
+                "TRANSCRIPT",
+                CYAN,
+                |_| {},
+                |ui| {
+                    ui.weak("Your most recent dictation will appear here.");
+                },
+            );
+        }
     }
 
     fn draw_speech_card(&mut self, ui: &mut egui::Ui) {
@@ -463,6 +505,10 @@ impl App {
                 });
                 ui.weak(self.settings.speech_model.hint());
                 ui.add_space(4.0);
+                if ui.available_width() >= 680. && ui.ctx().content_rect().height() >= 580. {
+                    ui.separator();
+                    ui.label(RichText::new("Shortcut behavior").font(widgets::heading(ui, 14.)));
+                }
 
                 ui.horizontal_wrapped(|ui| {
                     let hold = ui
@@ -582,30 +628,37 @@ impl App {
                             .color(widgets::text_color(ui, self.dictation_status.1)),
                     );
                 }
-                if !self.last_dictation.is_empty() {
-                    // Background status rows must not replace the copy control
-                    // or the selectable text's identity.
-                    ui.scope_builder(
-                        egui::UiBuilder::new().id(egui::Id::new("dictation-transcript")),
-                        |ui| {
-                            ui.horizontal(|ui| {
-                                let copy = ui.small_button("Copy");
-                                widgets::scroll_on_focus(&copy);
-                                copy_control = Some(copy.id);
-                                if copy.clicked() {
-                                    ui.ctx().copy_text(self.last_dictation.clone());
-                                }
-                                ui.add(
-                                    egui::Label::new(RichText::new(&self.last_dictation).italics())
-                                        .truncate(),
-                                )
-                                .on_hover_text(&self.last_dictation);
-                            });
-                        },
-                    );
-                }
             },
         );
+        if !self.last_dictation.is_empty() {
+            // The copy control keeps its identity when job status changes.
+            ui.scope_builder(
+                egui::UiBuilder::new().id(egui::Id::new("dictation-transcript")),
+                |ui| {
+                    ui.add_space(8.);
+                    widgets::card(
+                        ui,
+                        "TRANSCRIPT",
+                        CYAN,
+                        |ui| {
+                            let copy = ui.button("Copy");
+                            widgets::scroll_on_focus(&copy);
+                            copy_control = Some(copy.id);
+                            if copy.clicked() {
+                                ui.ctx().copy_text(self.last_dictation.clone());
+                            }
+                        },
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(&self.last_dictation)
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        },
+                    );
+                },
+            );
+        }
         // Record what was rendered, including a control clicked this frame.
         ui.data_mut(|data| {
             data.insert_temp(
@@ -914,7 +967,7 @@ mod tests {
                         for (target, node) in controls {
                             let bounds = node.bounds().unwrap();
                             assert!(
-                                bounds.x0 >= 176.0 && bounds.x1 <= f64::from(size.x),
+                                bounds.x0 >= 8.0 && bounds.x1 <= f64::from(size.x),
                                 "{} fits at {zoom}x on {page:?}, passes={passes}: {bounds:?}",
                                 node.label().unwrap()
                             );
@@ -1068,7 +1121,7 @@ mod tests {
                             .bounds()
                             .unwrap();
                         assert!(
-                            bounds.x0 >= 176.0
+                            bounds.x0 >= 8.0
                                 && bounds.x1 <= f64::from(size.x)
                                 && bounds.y0 >= 44.0
                                 && bounds.y1 <= f64::from(size.y)

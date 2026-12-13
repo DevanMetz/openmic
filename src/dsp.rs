@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod effects;
+
 pub const SR: u32 = 48_000;
 pub const FRAME: usize = 480; // 10 ms at 48 kHz, the RNNoise frame size
 
@@ -23,6 +25,7 @@ pub enum Model {
 /// Live per-frame controls shared between the GUI and the processing thread.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
+    pub effects: effects::VoiceEffects,
     pub model: Model,
     pub strength: f32,
     pub input_gain: f32,
@@ -44,6 +47,7 @@ pub struct Params {
 impl Default for Params {
     fn default() -> Self {
         Self {
+            effects: effects::VoiceEffects::default(),
             model: Model::default(),
             strength: 1.0,
             input_gain: 1.0,

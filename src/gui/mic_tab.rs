@@ -23,7 +23,8 @@ mod text {
     pub const CABLE_STEP: &str = "Set up VB-Cable";
     pub const CABLE_ACTION: &str = "Get VB-Cable";
     pub const CABLE_ACTION_HINT: Option<&str> = Some("Run the installer as administrator");
-    pub const CABLE_STEP_HELP: Option<&str> = Some("If installed, enable CABLE Input in Windows");
+    pub const CABLE_STEP_HELP: Option<&str> =
+        Some("Already installed? Enable CABLE Input in Windows.");
     pub const CABLE_MISSING: &str = "VB-Cable input isn't available.";
     pub const CABLE_INSTALL_HELP: Option<&str> = Some(
         "If installed, enable CABLE Input in Windows. Otherwise, run VB-Cable's setup as administrator.",
@@ -33,8 +34,8 @@ mod text {
         Some("For another virtual output, choose its matching input in Discord.");
     pub const DEFAULT_MIC: &str = "Make CABLE Output my Windows default mic while running";
     pub const DEFAULT_MIC_HELP: bool = true;
-    pub const DEFAULT_MIC_ON: &str = "In Discord: leave Voice & Video > Input Device on Default";
-    pub const DEFAULT_MIC_OFF: &str = "In Discord: Voice & Video > Input Device > CABLE Output";
+    pub const DEFAULT_MIC_ON: &str = "Leave Discord’s input device on Default.";
+    pub const DEFAULT_MIC_OFF: &str = "Use CABLE Output for input in Discord.";
     pub const BADGE_READY: &str = "VB-Cable connected";
     pub const BADGE_MISSING: &str = "VB-Cable unavailable";
     pub const DISCORD_MIC: &str = "In Discord, set Voice & Video > Input Device to CABLE Output";
@@ -42,7 +43,7 @@ mod text {
 
 #[cfg(not(windows))]
 mod text {
-    pub const CABLE_STEP: &str = "Set up OpenMic Microphone";
+    pub const CABLE_STEP: &str = "Set up virtual mic";
     pub const CABLE_ACTION: &str = "Create virtual mic";
     pub const CABLE_ACTION_HINT: Option<&str> = None;
     pub const CABLE_STEP_HELP: Option<&str> = None;
@@ -52,9 +53,8 @@ mod text {
     pub const CABLE_OTHER_HELP: Option<&str> = None;
     pub const DEFAULT_MIC: &str = "Make OpenMic Microphone my default mic while running";
     pub const DEFAULT_MIC_HELP: bool = false;
-    pub const DEFAULT_MIC_ON: &str = "In Discord: leave Voice & Video > Input Device on Default";
-    pub const DEFAULT_MIC_OFF: &str =
-        "In Discord: Voice & Video > Input Device > OpenMic Microphone";
+    pub const DEFAULT_MIC_ON: &str = "Leave Discord’s input device on Default.";
+    pub const DEFAULT_MIC_OFF: &str = "Use OpenMic Microphone for input in Discord.";
     pub const BADGE_READY: &str = "OpenMic Microphone ready";
     pub const BADGE_MISSING: &str = "OpenMic Microphone unavailable";
     pub const DISCORD_MIC: &str =
@@ -73,15 +73,23 @@ pub(super) enum Step {
 
 impl App {
     pub(super) fn draw_mic_tab(&mut self, ui: &mut egui::Ui) {
+        ui.scope_builder(
+            egui::UiBuilder::new().id(egui::Id::new("mic-effects")),
+            |ui| self.draw_effects(ui),
+        );
+        ui.add_space(8.);
+        let devices = (ui.available_width() * 0.331).clamp(323., 400.);
+        widgets::workspace(ui, self, devices, Self::draw_devices, Self::draw_voice_rows);
+    }
+
+    fn draw_devices(&mut self, ui: &mut egui::Ui) {
         if self.show_checklist() {
             self.draw_checklist(ui);
             ui.add_space(8.0);
         }
         self.draw_routing(ui);
-        ui.add_space(8.0);
-        self.draw_presets(ui);
-        ui.add_space(8.0);
-        self.draw_voice_rows(ui);
+        ui.add_space(10.0);
+        widgets::card(ui, "PRESETS", CYAN, |_| {}, |ui| self.draw_presets(ui));
     }
 
     // ---- first-run checklist ----------------------------------------------
@@ -127,21 +135,35 @@ impl App {
                 // The first step not yet done is the one to do now.
                 let current = steps.iter().position(|(_, done)| !done);
                 for (i, (step, done)) in steps.into_iter().enumerate() {
-                    ui.horizontal_wrapped(|ui| {
+                    if i > 0 {
+                        ui.add_space(3.0);
+                    }
+                    ui.horizontal(|ui| {
                         step_mark(ui, i + 1, done);
-                        let active = current == Some(i);
-                        let title = RichText::new(step_title(step, self.settings.default_mic));
+                        let title =
+                            RichText::new(step_title(step)).font(widgets::heading(ui, 13.0));
                         ui.label(if done {
                             title.weak()
-                        } else if active {
-                            title.strong()
+                        } else if current == Some(i) {
+                            title.color(widgets::text_color(ui, CYAN))
                         } else {
                             title
                         });
                         if !done {
-                            self.step_action(ui, step);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    self.step_action(ui, step);
+                                },
+                            );
                         }
                     });
+                    if !done && let Some(hint) = step_help(step, self.settings.default_mic) {
+                        ui.horizontal_top(|ui| {
+                            ui.add_space(18.);
+                            ui.add(egui::Label::new(RichText::new(hint).size(12.).weak()).wrap());
+                        });
+                    }
                 }
             },
         );
@@ -155,13 +177,8 @@ impl App {
         match step {
             Step::Cable => {
                 self.cable_action_button(ui, text::CABLE_ACTION, text::CABLE_ACTION_HINT, true);
-                if let Some(help) = text::CABLE_STEP_HELP {
-                    ui.weak(help);
-                }
             }
-            Step::Microphone => {
-                ui.weak("pick it under Routing below");
-            }
+            Step::Microphone => {}
             Step::Discord => {
                 if ui
                     .small_button("Done")
@@ -197,6 +214,7 @@ impl App {
             Some(hover) => button.on_hover_text(hover),
             None => button,
         };
+        widgets::scroll_on_focus(&button);
         if button.clicked() {
             #[cfg(windows)]
             super::open_url(ui.ctx(), VB_CABLE_URL);
@@ -231,10 +249,9 @@ impl App {
             return;
         }
         egui::Frame::new()
-            .fill(tone.gamma_multiply(0.08))
-            .stroke(egui::Stroke::new(1.0, tone.gamma_multiply(0.26)))
+            .fill(if tone == GREEN { ui.visuals().panel_fill } else { tone.gamma_multiply(0.08) })
             .corner_radius(8)
-            .inner_margin(egui::Margin::symmetric(10, 7))
+            .inner_margin(egui::Margin::symmetric(10, 9))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 match cable {
@@ -253,7 +270,9 @@ impl App {
                     Some(cable) if self.settings.output != cable => {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("A different processed output is selected.").color(widgets::text_color(ui, AMBER)));
-                            if ui.button(text::CABLE_USE).clicked() {
+                            let use_cable = ui.button(text::CABLE_USE);
+                            widgets::scroll_on_focus(&use_cable);
+                            if use_cable.clicked() {
                                 self.settings.output = cable;
                                 self.touch();
                                 if self.running() {
@@ -266,7 +285,7 @@ impl App {
                         }
                     }
                     Some(_) => {
-                        let changed = ui
+                        let default_mic = ui
                             .checkbox(
                                 &mut self.settings.default_mic,
                                 text::DEFAULT_MIC,
@@ -274,9 +293,9 @@ impl App {
                             .on_hover_text(
                                 "Apps set to the default microphone (Discord's default) hear your \
                                  cleaned voice. Your previous default comes back when OpenMic stops.",
-                            )
-                            .changed();
-                        if changed {
+                            );
+                        widgets::scroll_on_focus(&default_mic);
+                        if default_mic.changed() {
                             self.touch();
                         }
                         if text::DEFAULT_MIC_HELP {
@@ -299,7 +318,9 @@ impl App {
             "ROUTING",
             CYAN,
             |ui| {
-                refresh = ui.small_button("Refresh").clicked();
+                let button = ui.small_button("Refresh");
+                widgets::scroll_on_focus(&button);
+                refresh = button.clicked();
                 if cable {
                     widgets::badge(ui, text::BADGE_READY, GREEN);
                 } else {
@@ -309,36 +330,51 @@ impl App {
             |ui| {
                 let mut changed = false;
                 let mut monitor_changed = false;
-                egui::Grid::new("routing")
-                    .num_columns(2)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        for (label, id, field, pool) in [
-                            ("Microphone", 0, &mut self.settings.microphone, &self.inputs),
-                            (
-                                "Processed output",
-                                1,
-                                &mut self.settings.output,
-                                &self.outputs,
-                            ),
-                            (
-                                "Monitor output",
-                                2,
-                                &mut self.settings.monitor_output,
-                                &self.outputs,
-                            ),
-                        ] {
-                            let label = ui.label(RichText::new(label).weak());
-                            if combo(ui, id, field, pool).labelled_by(label.id).changed() {
-                                if id == 2 {
-                                    monitor_changed = true;
-                                } else {
-                                    changed = true;
-                                }
+                let stacked = ui.available_width() < 370.0;
+                let mut devices = |ui: &mut egui::Ui| {
+                    for (label, id, field, pool) in [
+                        ("Microphone", 0, &mut self.settings.microphone, &self.inputs),
+                        (
+                            "Processed output",
+                            1,
+                            &mut self.settings.output,
+                            &self.outputs,
+                        ),
+                        (
+                            "Monitor output",
+                            2,
+                            &mut self.settings.monitor_output,
+                            &self.outputs,
+                        ),
+                    ] {
+                        if stacked && id > 0 {
+                            ui.add_space(5.0);
+                        }
+                        let label = ui.label(RichText::new(label).weak());
+                        if combo(ui, id, field, pool).labelled_by(label.id).changed() {
+                            if id == 2 {
+                                monitor_changed = true;
+                            } else {
+                                changed = true;
                             }
+                        }
+                        if !stacked {
                             ui.end_row();
                         }
+                    }
+                };
+                if stacked {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().interact_size.y = 30.;
+                        ui.spacing_mut().button_padding.x = 8.;
+                        devices(ui);
                     });
+                } else {
+                    egui::Grid::new("routing")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .show(ui, devices);
+                }
                 if changed {
                     self.touch();
                     if self.running() {
@@ -377,7 +413,11 @@ impl App {
             .data_mut(|data| data.remove_temp::<bool>(reveal_id))
             .unwrap_or(false);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Preset").weak());
+            if ui.max_rect().width() < 370.0 {
+                ui.spacing_mut().button_padding = egui::vec2(10.,5.);
+                ui.spacing_mut().item_spacing = egui::vec2(6.,6.);
+                ui.spacing_mut().interact_size.y = 29.;
+            }
             for preset in builtins {
                 let chip = preset_chip(ui, preset, &current, false, 0);
                 if chip.clicked() {
@@ -503,11 +543,16 @@ impl App {
         for control in &controls {
             widgets::scroll_on_focus(control);
         }
-        ui.add_space(4.0);
+        ui.add_space(5.0);
+        if ui.available_width() < 370.0 {
+            ui.separator();
+            ui.add_space(5.0);
+            ui.spacing_mut().interact_size.y = 28.;
+        }
         ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new("mic-test-controls")), |ui| {
             ui.horizontal_wrapped(|ui| {
                 let bypass = widgets::pill(ui, &mut self.settings.bypass, "Bypass", MUTED)
-                    .on_hover_text("Skip noise reduction and both gates. Mic level, rumble filter, output level and mute still apply.");
+                    .on_hover_text("Skip noise reduction, both gates and voice effects. Mic level, rumble filter, output level and mute still apply.");
                 widgets::scroll_on_focus(&bypass);
                 if bypass.changed() {
                     self.apply_live();
@@ -536,7 +581,7 @@ impl App {
         let mut changed = viz::Changed::default();
         widgets::card(
             ui,
-            "YOUR VOICE, STEP BY STEP",
+            "VOICE PROCESSING",
             CYAN,
             |ui| {
                 let hint = "drag or scroll · Tab, then arrows · double-click to reset";
@@ -547,9 +592,13 @@ impl App {
                 if bypassed {
                     ui.colored_label(
                         widgets::text_color(ui, AMBER),
-                        "Bypass is on: noise reduction and both gates are skipped.",
+                        "Bypass skips noise reduction, both gates and voice effects.",
                     )
                     .on_hover_text("Mic level, rumble filter, output level and mute still apply.");
+                }
+                if ui.available_width() >= 462. && ui.ctx().content_rect().height() >= 570. {
+                    viz::signal_history(ui, frames);
+                    ui.add_space(6.);
                 }
                 // Keep native switch and link IDs stable when other page sections change.
                 changed = ui
@@ -575,7 +624,7 @@ impl App {
         }
     }
 
-    /// The footer's "Running · voice 42%", unless a warning is showing.
+    /// Preserve recent warnings while updating the live speech probability.
     pub(super) fn update_running_status(&mut self) {
         let Some(stats) = self.engine.as_ref().map(Engine::stats) else {
             return;
@@ -706,12 +755,12 @@ fn preset_chip(
                     let mut button = egui::Button::selectable(selected, &preset.name)
                         .frame(true)
                         .truncate()
-                        .corner_radius(egui::CornerRadius::same(13))
+                        .corner_radius(egui::CornerRadius::same(6))
                         .min_size(size);
                     if selected {
                         button = button
-                            .fill(CYAN.gamma_multiply(if visuals.dark_mode { 0.22 } else { 0.18 }))
-                            .stroke(egui::Stroke::new(1.0, CYAN.gamma_multiply(0.75)));
+                            .fill(visuals.selection.bg_fill)
+                            .stroke(egui::Stroke::new(1.0, widgets::text_color(ui, CYAN)));
                     } else {
                         button = button
                             .fill(visuals.widgets.inactive.weak_bg_fill)
@@ -739,13 +788,24 @@ fn preset_chip(
     chip
 }
 
-fn step_title(step: Step, default_mic: bool) -> &'static str {
+fn step_title(step: Step) -> &'static str {
     match step {
         Step::Cable => text::CABLE_STEP,
         Step::Microphone => "Choose your microphone",
-        Step::Discord if default_mic => "In Discord, set Voice & Video > Input Device to Default",
-        Step::Discord => text::DISCORD_MIC,
-        Step::Test => "Test your mic: hear yourself raw and cleaned",
+        Step::Discord => "Connect Discord",
+        Step::Test => "Test your mic",
+    }
+}
+
+fn step_help(step: Step, default_mic: bool) -> Option<&'static str> {
+    match step {
+        Step::Cable => text::CABLE_STEP_HELP,
+        Step::Microphone => Some("Select a device under Routing below."),
+        Step::Discord if default_mic => {
+            Some("In Discord, set Voice & Video > Input Device to Default.")
+        }
+        Step::Discord => Some(text::DISCORD_MIC),
+        Step::Test => Some("Compare the original and cleaned recordings."),
     }
 }
 
@@ -833,7 +893,7 @@ mod tests {
                             })
                             .unwrap()
                     };
-                    let (heading, heading_clip) = text_rect("YOUR VOICE, STEP BY STEP");
+                    let (heading, heading_clip) = text_rect("VOICE PROCESSING");
                     let (hint, hint_clip) = text_rect(hint);
                     assert!(
                         !heading.intersects(hint),
@@ -890,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn routing_selectors_fit_and_have_named_purposes_at_zoom() {
+    fn routing_and_effect_selectors_fit_and_have_named_purposes_at_zoom() {
         use egui::accesskit::Role;
         for dark in [true, false] {
             for passes in [1, 2] {
@@ -919,24 +979,26 @@ mod tests {
                                 .iter()
                                 .filter(|(_, node)| node.role() == Role::ComboBox)
                                 .count(),
-                            3
+                            6
                         );
                         for (purpose, value) in [
-                            ("Microphone", &app.settings.microphone),
-                            ("Processed output", &app.settings.output),
-                            ("Monitor output", &app.settings.monitor_output),
+                            ("Microphone", app.settings.microphone.as_str()),
+                            ("Processed output", app.settings.output.as_str()),
+                            ("Monitor output", app.settings.monitor_output.as_str()),
+                            ("Voice", "Natural"),
+                            ("Filter", "Flat"),
+                            ("Space", "Dry"),
                         ] {
                             let (_, node) = tree
                                 .nodes
                                 .iter()
                                 .find(|(_, node)| {
-                                    node.role() == Role::ComboBox
-                                        && node.value() == Some(value.as_str())
+                                    node.role() == Role::ComboBox && node.value() == Some(value)
                                 })
                                 .unwrap();
                             let bounds = node.bounds().unwrap();
                             assert!(
-                                bounds.x0 >= 176.0 && bounds.x1 <= f64::from(size.x),
+                                bounds.x0 >= 8.0 && bounds.x1 <= f64::from(size.x),
                                 "{purpose} fits the viewport; zoom={zoom}, passes={passes}, long_names={long_names}: {bounds:?}"
                             );
                             let label = *tree
@@ -1443,7 +1505,7 @@ mod tests {
                     }
                     assert_eq!(
                         app.page, page,
-                        "the key must not activate the old {old_label} sidebar button"
+                        "the key must not activate the old {old_label} navigation button"
                     );
                     assert_eq!(
                         app.settings.processing(),
@@ -2119,7 +2181,7 @@ mod tests {
                                 &ctx,
                                 size,
                                 vec![
-                                    egui::Event::PointerMoved(egui::pos2(184.0, size.y * 0.5)),
+                                    egui::Event::PointerMoved(egui::pos2(5.0, size.y * 0.6)),
                                     egui::Event::MouseWheel {
                                         unit: egui::MouseWheelUnit::Point,
                                         delta: egui::vec2(0.0, 1000.0),
@@ -2143,10 +2205,12 @@ mod tests {
                                 .1
                                 .bounds()
                                 .unwrap();
-                            if role == Role::Slider && label == "Remove noise" {
+                            // At 900 points the processing column starts at the top.
+                            // The final fader still requires a scroll in either layout.
+                            if role == Role::Slider && label == "Hear yourself" {
                                 assert!(
                                     before.y1 > f64::from(size.y),
-                                    "manual scrolling can leave the focused noise slider off screen"
+                                    "manual scrolling can leave the focused monitor slider off screen"
                                 );
                             }
                             for _ in 0..8 {
@@ -2854,7 +2918,7 @@ mod tests {
                     );
                     let bounds = node.bounds().unwrap();
                     assert!(
-                        bounds.x0 >= 176.0
+                        bounds.x0 >= 8.0
                             && bounds.x1 <= f64::from(size.x)
                             && bounds.y0 >= 44.0
                             && bounds.y1 <= f64::from(size.y),
@@ -2876,7 +2940,9 @@ mod tests {
                     );
                     assert!(app.engine.is_none() && app.dirty_since.is_none());
                 }
-                for (delta, visible) in [(-1000.0, false), (1000.0, true)] {
+                // Move away and back by the same amount. Scrolling to the
+                // absolute top now places the last saved preset below the fold.
+                for (delta, visible) in [(-280.0, false), (280.0, true)] {
                     draw_voice(
                         &mut app,
                         &ctx,
@@ -4224,7 +4290,7 @@ mod tests {
                             assert!(
                                 bounds.y0 >= 44.0
                                     && bounds.y1 <= f64::from(size.y)
-                                    && bounds.x0 >= 176.0
+                                    && bounds.x0 >= 8.0
                                     && bounds.x1 <= f64::from(size.x),
                                 "the focused save control stays visible: {bounds:?}"
                             );

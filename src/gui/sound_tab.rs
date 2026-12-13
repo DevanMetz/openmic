@@ -16,7 +16,7 @@ use super::{
     AMBER, App, Binding, CYAN, CachedClip, GREEN, MUTED, RED, VIOLET, clip_key, clock_time,
     file_name, number_field, number_text_edit, short, volume_slider, volume_slider_up_to,
 };
-use crate::config::Pad;
+use crate::config::{Pad, PadColor};
 use crate::record::{self, PEAKS_PER_SECOND, Recorder, Source};
 use crate::widgets;
 
@@ -90,7 +90,179 @@ fn add_clips_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     .on_hover_text("Up to 10 minutes per clip (5 minutes at 192 kHz)")
 }
 
+/// Views are temporary. Pad order, hotkeys and playback always use the
+/// original board index, even when the visible grid is filtered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PadView {
+    All,
+    Starred,
+    Active,
+}
+
+pub(super) fn pad_color(color: PadColor) -> Color32 {
+    match color {
+        PadColor::Mint => CYAN,
+        PadColor::Sky => Color32::from_rgb(101, 199, 255),
+        PadColor::Violet => VIOLET,
+        PadColor::Gold => AMBER,
+        PadColor::Rose => RED,
+    }
+}
+
 impl App {
+    fn draw_pad_color(&mut self, ui: &mut egui::Ui, index: usize) {
+        let Some(pad) = self.settings.sounds.get_mut(index) else {
+            return;
+        };
+        let original = pad.color;
+        ui.horizontal(|ui| {
+            ui.label("Pad color");
+            for (color, name) in [
+                (PadColor::Mint, "Mint"),
+                (PadColor::Sky, "Sky"),
+                (PadColor::Violet, "Violet"),
+                (PadColor::Gold, "Gold"),
+                (PadColor::Rose, "Rose"),
+            ] {
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(28., 28.), egui::Sense::click());
+                let response = response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(name);
+                if response.clicked() {
+                    widgets::finish_keyboard_activation(ui.ctx());
+                    pad.color = color;
+                }
+                let selected = pad.color == color;
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::RadioButton,
+                        true,
+                        selected,
+                        format!("{name} pad color"),
+                    )
+                });
+                if response.has_focus() {
+                    ui.painter().rect_stroke(
+                        rect,
+                        5.,
+                        ui.visuals().selection.stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let center = rect.center();
+                let p = ui.painter();
+                p.circle_filled(
+                    center,
+                    if response.hovered() { 11. } else { 9. },
+                    pad_color(color),
+                );
+                if selected {
+                    let mark =
+                        [(-4., 0.), (-1., 3.), (4., -3.)].map(|(x, y)| center + egui::vec2(x, y));
+                    p.add(egui::Shape::line(
+                        mark.to_vec(),
+                        egui::Stroke::new(2., Color32::from_gray(22)),
+                    ));
+                }
+            }
+        });
+        if original != pad.color {
+            self.touch();
+        }
+    }
+
+    fn clear_pad_filters(&mut self) {
+        self.pad_filter.clear();
+        self.pad_view = PadView::All;
+    }
+
+    fn pad_matches(&self, pad: &Pad, query: &str) -> bool {
+        let visible = match self.pad_view {
+            PadView::All => true,
+            PadView::Starred => pad.starred,
+            PadView::Active => {
+                self.pad_progress.contains_key(&clip_key(&pad.path)) || self.clip_loading(&pad.path)
+            }
+        };
+        visible
+            && (query.is_empty()
+                || pad.display_name().to_lowercase().contains(query)
+                || pad
+                    .hotkey
+                    .as_ref()
+                    .is_some_and(|k| k.to_lowercase().contains(query)))
+    }
+
+    fn draw_pad_filters(&mut self, ui: &mut egui::Ui, reveal: Option<egui::Id>) -> bool {
+        let id = egui::Id::new("soundboard-search");
+        let find = self.capturing.is_none()
+            && self.renaming_pad.is_none()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+        let to_first = self.capturing.is_none()
+            && ui.memory(|m| m.has_focus(id))
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+        ui.horizontal_wrapped(|ui| {
+            let width = ui.available_width();
+            ui.spacing_mut().item_spacing.x = 6.;
+            for (view, label, hint) in [
+                (PadView::All, "All", "Show the full board"),
+                (
+                    PadView::Starred,
+                    "On strip",
+                    "Show starred pads on the floating strip",
+                ),
+                (
+                    PadView::Active,
+                    "Active",
+                    "Show playing, paused and loading clips",
+                ),
+            ] {
+                let tab = ui
+                    .selectable_value(&mut self.pad_view, view, label)
+                    .on_hover_text(hint);
+                widgets::scroll_on_focus(&tab);
+            }
+            let search = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.pad_filter)
+                        .id(id)
+                        .hint_text("Search clips")
+                        .desired_width((width - 236.).clamp(118., 260.)),
+                )
+                .on_hover_text(
+                    "Ctrl+F searches names and hotkeys. Press Down to focus the first match.",
+                );
+            if find {
+                search.request_focus();
+            }
+            widgets::scroll_on_focus(&search);
+            if find || reveal == Some(search.id) {
+                search.scroll_to_me(Some(egui::Align::Center));
+            }
+            if !self.pad_filter.is_empty() {
+                let clear = ui.button("×").on_hover_text("Clear search");
+                clear.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Clear search")
+                });
+                widgets::scroll_on_focus(&clear);
+                if clear.clicked() {
+                    widgets::finish_keyboard_activation(ui.ctx());
+                    self.pad_filter.clear();
+                    search.request_focus();
+                }
+            }
+            if width >= 815. {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak("Click a name to rename or drag a pad to reorder.");
+                });
+            }
+        });
+        to_first
+    }
+
     pub(super) fn reveal_pad(&mut self, index: usize, ctx: &egui::Context) {
         if self.quitting {
             return;
@@ -102,7 +274,7 @@ impl App {
         self.capturing = None;
         self.close_trim_editor();
         egui::Popup::close_all(ctx);
-        self.pad_filter.clear();
+        self.clear_pad_filters();
         self.pad_to_reveal = Some(path);
         self.page = super::Page::Soundboard;
         self.set_collapsed(ctx, false);
@@ -239,13 +411,12 @@ impl App {
             self.finish_pad_rename(!cancel);
             if restore {
                 let filter = self.pad_filter.trim().to_lowercase();
-                let hidden = self.settings.sounds.len() > SEARCH_FROM
-                    && self
-                        .settings
-                        .sounds
-                        .iter()
-                        .find(|pad| pad.path == path)
-                        .is_some_and(|pad| !pad.display_name().to_lowercase().contains(&filter));
+                let hidden = self
+                    .settings
+                    .sounds
+                    .iter()
+                    .find(|pad| pad.path == path)
+                    .is_some_and(|pad| !self.pad_matches(pad, &filter));
                 let target = if hidden {
                     egui::Id::new("soundboard-search")
                 } else {
@@ -315,7 +486,7 @@ impl App {
                             if !ctx.memory(|memory| {
                                 memory.has_focus(egui::Id::new("soundboard-search"))
                             }) {
-                                self.pad_filter.clear();
+                                self.clear_pad_filters();
                             }
                             self.touch();
                             import.added += 1;
@@ -415,7 +586,7 @@ impl App {
         self.finish_pad_rename(true);
         self.capturing = None;
         self.page = super::Page::Soundboard;
-        self.pad_filter.clear();
+        self.clear_pad_filters();
         self.import_sounds(paths, ctx);
     }
 
@@ -424,6 +595,9 @@ impl App {
             return;
         }
         let removed = self.settings.sounds.remove(index);
+        if self.settings.sounds.is_empty() {
+            self.clear_pad_filters();
+        }
         self.cancel_clip_loading(&removed.path);
         if self
             .renaming_pad
@@ -677,7 +851,7 @@ impl App {
                         self.touch();
                     }
                     if !ctx.memory(|memory| memory.has_focus(egui::Id::new("soundboard-search"))) {
-                        self.pad_filter.clear();
+                        self.clear_pad_filters();
                     }
                 } else {
                     self.record_status = (format!("Saved {}", file_name(&path)), GREEN);
@@ -768,6 +942,12 @@ impl App {
                         input.focused && !input.pointer.any_down() && !input.pointer.any_released()
                     })
             });
+        let spacious = ui.available_width() >= 720. && ui.ctx().content_rect().height() >= 580.;
+        let transport_size = if spacious {
+            egui::vec2(148., 38.)
+        } else {
+            egui::Vec2::ZERO
+        };
         widgets::card(
             ui,
             "RECORD A CLIP",
@@ -806,6 +986,10 @@ impl App {
                 );
             },
             |ui| {
+                if spacious {
+                    ui.spacing_mut().interact_size.y = 29.;
+                    ui.spacing_mut().item_spacing.y = 7.;
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.allocate_ui_with_layout(
                         egui::vec2(54.0, ui.spacing().interact_size.y),
@@ -938,8 +1122,11 @@ impl App {
                                 } else {
                                     let stop_button = ui.add(
                                         egui::Button::new(
-                                            RichText::new("Stop recording").color(Color32::BLACK),
+                                            RichText::new("Stop recording")
+                                                .font(widgets::heading(ui, 14.))
+                                                .color(Color32::BLACK),
                                         )
+                                        .min_size(transport_size)
                                         .fill(RED),
                                     );
                                     widgets::scroll_on_focus(&stop_button);
@@ -951,7 +1138,11 @@ impl App {
                                     ui.label(
                                         RichText::new(clock_time(elapsed))
                                             .color(widgets::text_color(ui, RED))
-                                            .monospace(),
+                                            .font(egui::FontId::monospace(if spacious {
+                                                19.
+                                            } else {
+                                                13.
+                                            })),
                                     );
                                 }
                                 ui.weak(format!("· {}", file_size(recorder.bytes())));
@@ -960,13 +1151,12 @@ impl App {
                     );
                     ui.add_space(6.0);
                     // The last six seconds, scrolling in from the right.
-                    widgets::waveform(
-                        ui,
-                        &peaks,
-                        Some(window),
-                        64.0,
-                        if finishing { CYAN } else { RED },
-                    );
+                    let color = if finishing { CYAN } else { RED };
+                    if spacious {
+                        recording_monitor(ui, &peaks, color);
+                    } else {
+                        widgets::waveform(ui, &peaks, Some(window), 64., color);
+                    }
                     ui.add_space(6.0);
                     let level = peaks.iter().rev().take(5).fold(0.0f32, |m, &p| m.max(p));
                     let width = ui.available_width();
@@ -984,7 +1174,13 @@ impl App {
                         );
                     }
                 } else if let Some(take) = &self.take {
-                    widgets::waveform(ui, take.peaks(), None, 56.0, VIOLET);
+                    widgets::waveform(
+                        ui,
+                        take.peaks(),
+                        None,
+                        if spacious { 136. } else { 56. },
+                        widgets::text_color(ui, VIOLET),
+                    );
                     if is_silent(take.peaks()) {
                         ui.colored_label(widgets::text_color(ui, AMBER), "This take is silent.");
                     }
@@ -1044,8 +1240,11 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 let record = ui.add(
                                     egui::Button::new(
-                                        RichText::new("⏺  Record").color(Color32::BLACK),
+                                        RichText::new("⏺  Record")
+                                            .font(widgets::heading(ui, 14.))
+                                            .color(Color32::BLACK),
                                     )
+                                    .min_size(transport_size)
                                     .fill(RED),
                                 );
                                 widgets::scroll_on_focus(&record);
@@ -1055,6 +1254,10 @@ impl App {
                             })
                         },
                     );
+                    if spacious {
+                        ui.add_space(6.);
+                        recording_monitor(ui, &[], RED);
+                    }
                 }
                 ui.add_space(4.0);
                 let mut label = egui::Label::new(
@@ -1206,6 +1409,35 @@ impl App {
                 self.set_pad_volume(index, volume);
             }
         });
+        self.draw_pad_hotkey(ui, &pad);
+        let mut starred = pad.starred;
+        if menu_control(
+            ui,
+            "strip",
+            egui::Checkbox::new(&mut starred, "Show on the strip"),
+        )
+        .changed()
+        {
+            self.toggle_star(index);
+        }
+        ui.separator();
+        ui.scope_builder(
+            egui::UiBuilder::new().id(ui.make_persistent_id("pad-trim")),
+            |ui| self.trim_editor(ui, index),
+        );
+        ui.separator();
+        let remove_button = menu_control(ui, "remove", egui::Button::new("Remove from soundboard"));
+        if remove_button.clicked() {
+            let keyboard = remove_button.has_focus()
+                && ui.input(|input| {
+                    input.focused && !input.pointer.any_down() && !input.pointer.any_released()
+                });
+            *remove = Some((index, keyboard));
+            ui.close();
+        }
+    }
+
+    fn draw_pad_hotkey(&mut self, ui: &mut egui::Ui, pad: &Pad) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Hotkey");
             ui.monospace(pad.hotkey.as_deref().unwrap_or("none"));
@@ -1252,31 +1484,6 @@ impl App {
                 widgets::text_color(ui, AMBER),
                 "Global shortcuts are unavailable. Restart OpenMic to retry.",
             );
-        }
-        let mut starred = pad.starred;
-        if menu_control(
-            ui,
-            "strip",
-            egui::Checkbox::new(&mut starred, "Show on the strip"),
-        )
-        .changed()
-        {
-            self.toggle_star(index);
-        }
-        ui.separator();
-        ui.scope_builder(
-            egui::UiBuilder::new().id(ui.make_persistent_id("pad-trim")),
-            |ui| self.trim_editor(ui, index),
-        );
-        ui.separator();
-        let remove_button = menu_control(ui, "remove", egui::Button::new("Remove from soundboard"));
-        if remove_button.clicked() {
-            let keyboard = remove_button.has_focus()
-                && ui.input(|input| {
-                    input.focused && !input.pointer.any_down() && !input.pointer.any_released()
-                });
-            *remove = Some((index, keyboard));
-            ui.close();
         }
     }
 
@@ -1570,7 +1777,10 @@ impl App {
                     })
             });
         let reveal = self.pad_to_reveal.take();
-        ui.weak("Drop audio files to add clips. Click a pad to play, pause or resume.");
+        let compact = ui.ctx().content_rect().height() < 480.;
+        if !compact {
+            ui.weak("Drop audio files to add clips. Click a pad to play, pause or resume.");
+        }
         if let Some(import) = &self.clip_import {
             let mut cancel = false;
             let cancelling = import.cancel.load(Ordering::Relaxed);
@@ -1612,7 +1822,7 @@ impl App {
                 if self.waiting_for_device {
                     "Waiting for your audio device before clips can play."
                 } else {
-                    "Start OpenMic (bottom left) to play clips."
+                    "Use Start above to play clips."
                 },
             );
         }
@@ -1632,7 +1842,9 @@ impl App {
                 ),
             );
         }
-        ui.add_space(6.0);
+        if !compact {
+            ui.add_space(6.0);
+        }
 
         let playing: Vec<String> = self
             .settings
@@ -1653,6 +1865,13 @@ impl App {
             0 => "Choose a pad below".to_owned(),
             1 => playing[0].clone(),
             n => format!("{n} clips playing"),
+        };
+        let single = if self.playing.len() == 1 {
+            self.pad_progress.get(&self.playing[0]).copied()
+        } else if self.pad_progress.len() == 1 {
+            self.pad_progress.values().next().copied()
+        } else {
+            None
         };
         // Header status changes must not replace focused playback controls.
         ui.scope_builder(
@@ -1687,11 +1906,16 @@ impl App {
                     |ui| {
                         let stop = ui
                             .horizontal_wrapped(|ui| {
-                                let title_width = (ui.available_width() - 115.0).max(140.0);
+                                let wide = ui.available_width() >= 740.;
+                                let title_width = if wide {
+                                    ui.available_width() * 0.39
+                                } else {
+                                    (ui.available_width() - 116.).max(140.)
+                                };
                                 ui.vertical(|ui| {
-                                    ui.set_max_width(title_width);
+                                    ui.set_width(title_width);
                                     ui.add(
-                                        egui::Label::new(RichText::new(title).size(15.0).strong())
+                                        egui::Label::new(RichText::new(title).font(widgets::heading(ui,16.0)))
                                             .truncate(),
                                     );
                                     let (subtitle, subtitle_color) =
@@ -1725,13 +1949,23 @@ impl App {
                                         .truncate(),
                                     );
                                 });
+                                if wide {
+                                    let width = (ui.available_width() - title_width - 146.).max(100.);
+                                    draw_playback_progress(ui, width, single);
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
+                                        let mut stop=egui::Button::new("Stop clips");
+                                        if wide {
+                                            stop=stop.min_size(egui::vec2(108.,32.));
+                                            if !self.pad_progress.is_empty() || loading {
+                                                stop=stop.fill(RED.gamma_multiply(0.13)).stroke(egui::Stroke::new(1.,RED.gamma_multiply(0.55)));
+                                            }
+                                        }
                                         let response = ui.add_enabled(
-                                            !self.pad_progress.is_empty() || loading,
-                                            egui::Button::new("Stop clips"),
-                                        );
+                                            !self.pad_progress.is_empty() || loading,stop,
+                                        ).on_hover_text("Stop all playing, paused and loading pads");
                                         if response.clicked() {
                                             self.stop_clips();
                                         }
@@ -1742,8 +1976,9 @@ impl App {
                             })
                             .inner;
                         ui.add_space(4.0);
-                        let volume = ui
+                        let (volume,hear_clips,overlap) = ui
                             .horizontal_wrapped(|ui| {
+                                ui.spacing_mut().slider_width = (ui.available_width()*0.38).clamp(100.,340.);
                                 let label = ui.label("Clip volume");
                                 let original = self.settings.sound_volume;
                                 let response = volume_slider(ui, &mut self.settings.sound_volume)
@@ -1752,11 +1987,7 @@ impl App {
                                     self.apply_live();
                                 }
                                 ui.weak("Clips only");
-                                response
-                            })
-                            .inner;
-                        let (hear_clips, overlap) = ui
-                            .horizontal_wrapped(|ui| {
+                                if ui.max_rect().width()<740. {ui.end_row();} else {ui.add_space(24.);}
                                 let hear_clips = ui
                                     .checkbox(&mut self.settings.monitor_clips, "Hear soundboard")
                                     .on_hover_text("Play clips through the monitor output selected on the Voice page. Monitor volume also applies.");
@@ -1773,7 +2004,7 @@ impl App {
                                 if overlap.changed() {
                                     self.touch();
                                 }
-                                (hear_clips, overlap)
+                                (response,hear_clips, overlap)
                             })
                             .inner;
                         for response in [&stop, &volume, &hear_clips, &overlap] {
@@ -1796,11 +2027,13 @@ impl App {
         ui.add_space(8.0);
 
         let sounds = self.settings.sounds.clone();
+        let filtered = self.pad_view != PadView::All || !self.pad_filter.trim().is_empty();
         let mut add_header = None;
         let mut add_empty = None;
         let mut remove_index = None;
         let mut pad_scope = None;
         let mut trim_open = false;
+        let mut large_pads = self.settings.large_pads;
         widgets::card(
             ui,
             "SOUND PADS",
@@ -1813,7 +2046,18 @@ impl App {
                         response.scroll_to_me(Some(egui::Align::Center));
                     }
                     add_header = Some(response);
-                    widgets::badge(ui, &format!("{} clips", sounds.len()), CYAN);
+                    let size = ui
+                        .checkbox(&mut large_pads, "Large pads")
+                        .on_hover_text("Use a wider grid with larger play buttons");
+                    widgets::scroll_on_focus(&size);
+
+                    let count = sounds.len();
+                    let unit = match (filtered, count) {
+                        (true, _) => "total",
+                        (_, 1) => "clip",
+                        _ => "clips",
+                    };
+                    widgets::badge(ui, &format!("{count} {unit}"), CYAN);
                 }
             },
             |ui| {
@@ -1844,53 +2088,48 @@ impl App {
                             ui.add_space(pad_y);
                         });
                 } else {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.weak("Click a name to rename; drag to reorder.");
-                        // A search box once the board gets long.
-                        if sounds.len() > SEARCH_FROM {
-                            let response = ui.add(
-                                egui::TextEdit::singleline(&mut self.pad_filter)
-                                    .id(egui::Id::new("soundboard-search"))
-                                    .hint_text("Search clips")
-                                    .desired_width(ui.available_width().min(140.0)),
-                            );
-                            widgets::scroll_on_focus(&response);
-                            if focus_to_reveal == Some(response.id) {
-                                response.scroll_to_me(Some(egui::Align::Center));
-                            }
-                        }
-                    });
-                    ui.add_space(8.0);
-                    let filter = if sounds.len() > SEARCH_FROM {
-                        self.pad_filter.trim().to_lowercase()
-                    } else {
-                        String::new()
-                    };
-                    let shown: Vec<usize> = (0..sounds.len())
-                        .filter(|&i| {
-                            filter.is_empty()
-                                || sounds[i].display_name().to_lowercase().contains(&filter)
-                        })
+                    let to_first = self.draw_pad_filters(ui, focus_to_reveal);
+                    if !compact {
+                        ui.add_space(8.0);
+                    }
+                    let filter = self.pad_filter.trim().to_lowercase();
+                    let shown: Vec<_> = sounds
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, pad)| self.pad_matches(pad, &filter).then_some(i))
                         .collect();
                     if shown.is_empty() {
-                        ui.weak(format!("No clips match \"{}\"", self.pad_filter.trim()));
+                        ui.add_space(10.);
+                        ui.horizontal_wrapped(|ui| {
+                            let message = if !filter.is_empty() {
+                                "No clips match this search."
+                            } else if self.pad_view == PadView::Starred {
+                                "Star a pad to put it on the floating strip."
+                            } else {
+                                "No clips are playing, paused or loading."
+                            };
+                            ui.weak(message);
+                            let all = ui.button("Show all clips");
+                            widgets::scroll_on_focus(&all);
+                            if all.clicked() {
+                                widgets::finish_keyboard_activation(ui.ctx());
+                                self.clear_pad_filters();
+                                focus_soundboard_control(
+                                    ui.ctx(),
+                                    egui::Id::new("soundboard-search"),
+                                );
+                            }
+                        });
                     }
                     let mut moved = None;
-                    let mut reveal_grid = false;
-                    // Fill the remaining window height (keeping room for at least one full pad on tiny windows).
-                    let pads_height =
-                        (viewport_h - (ui.cursor().top() - page_top) - 16.0).max(124.0);
-                    let pads = ScrollArea::vertical()
-                        .id_salt("sound_pads")
-                        .min_scrolled_height(pads_height)
-                        .max_height(pads_height)
-                        .auto_shrink([false; 2])
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
+                    // The whole workspace scrolls as one surface. A second scroll
+                    // area here traps wheel input at the first and last pad.
+                    ui.scope(|ui| {
                             let gap = 8.0;
                             ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
                             // Keep a readable name beside the play and remove controls.
-                            let columns = ((ui.available_width() + gap) / (150.0 + gap))
+                            let min_width = if self.settings.large_pads {292.} else {205.};
+                            let columns = ((ui.available_width() + gap) / (min_width + gap))
                                 .floor()
                                 .clamp(1.0, 6.0) as usize;
                             let width = (ui.available_width() - (columns - 1) as f32 * gap)
@@ -1909,6 +2148,7 @@ impl App {
                                                 })
                                             });
                                         let state = PadState {
+                                            large: self.settings.large_pads,
                                             loading: self.clip_loading(&pad.path),
                                             error: self
                                                 .clip_errors
@@ -1926,7 +2166,7 @@ impl App {
                                                 .as_ref()
                                                 .is_some_and(|edit| edit.path == pad.path),
                                         };
-                                        let (play, remove, star, name, edit, reveal_page) =
+                                        let PadControls { play, remove, star, name, edit, stop, pad_rect } =
                                             clip_pad(
                                                 ui,
                                                 i,
@@ -1935,23 +2175,33 @@ impl App {
                                                 state,
                                                 (row_number, column),
                                             );
-                                        reveal_grid |= reveal_page;
-                                        // A removed pad shifts the rows. Reveal the new grid
-                                        // position rather than the destination's previous rect.
-                                        reveal_grid |= focus_to_reveal.is_some_and(|target| {
-                                            [&play, &remove, &star, &name, &edit]
-                                                .into_iter()
+                                        if focus_to_reveal.is_some_and(|target| {
+                                            [&play, &remove, &star, &name, &edit].into_iter().chain(stop.iter())
                                                 .any(|response| response.id == target)
-                                        });
-                                        if reveal.as_deref() == Some(pad.path.as_path()) {
-                                            play.scroll_to_me(Some(egui::Align::Center));
-                                            play.request_focus();
-                                            reveal_grid = true;
+                                        }) {
+                                            ui.scroll_to_rect(pad_rect, None);
                                         }
-                                        if name.clicked() {
+                                        if reveal.as_deref() == Some(pad.path.as_path()) || (to_first && row_number == 0 && column == 0) {
+                                            ui.scroll_to_rect(pad_rect, Some(egui::Align::Center));
+                                            play.request_focus();
+                                        }
+                                        if let Some(stop) = &stop && stop.clicked() {
+                                            self.stop_pad(&pad.path);
+                                            if stop.has_focus() {
+                                                widgets::finish_keyboard_activation(ui.ctx());
+                                                let target = if self.pad_view == PadView::Active {
+                                                    egui::Id::new("soundboard-search")
+                                                } else { play.id };
+                                                focus_soundboard_control(ui.ctx(),target);
+                                            }
+                                        } else if name.clicked() {
                                             self.begin_pad_rename(pad);
                                         } else if star.clicked() {
                                             self.toggle_star(i);
+                                            if self.pad_view == PadView::Starred && star.has_focus() {
+                                                widgets::finish_keyboard_activation(ui.ctx());
+                                                focus_soundboard_control(ui.ctx(),egui::Id::new("soundboard-search"));
+                                            }
                                         } else if play.clicked() {
                                             self.toggle_clip(i, ui.ctx());
                                         }
@@ -2007,7 +2257,15 @@ impl App {
                                                         "Drag the markers to keep part of the clip. Volume above 100% may distort.",
                                                     );
                                                     ui.separator();
-                                                    self.trim_editor(ui, i);
+                                                    // Keep the controls below the waveform in place
+                                                    // while the clip decodes in the background.
+                                                    ui.scope(|ui| {
+                                                        ui.set_min_height(108.);
+                                                        self.trim_editor(ui, i);
+                                                    });
+                                                    ui.separator();
+                                                    self.draw_pad_color(ui, i);
+                                                    self.draw_pad_hotkey(ui, pad);
                                                     if let Some(focused) = ui.memory(|memory| memory.focused())
                                                         .and_then(|id| ui.ctx().read_response(id))
                                                         && focused.layer_id == ui.layer_id()
@@ -2017,6 +2275,10 @@ impl App {
                                                     }
                                                 });
                                             });
+                                        if edit_was_open && self.capturing.as_ref() == Some(&Binding::Pad(pad.path.clone()))
+                                            && ui.input(|input| !input.pointer.any_down() && !input.pointer.any_released()) {
+                                            focus_soundboard_control(ui.ctx(),edit.id);
+                                        }
                                         if edit_was_open
                                             && ui
                                                 .input(|input| input.key_pressed(egui::Key::Escape))
@@ -2026,7 +2288,7 @@ impl App {
                                         let menu_id = egui::Popup::default_response_id(&play);
                                         let origin_id = menu_id.with("keyboard-origin");
                                         let keyboard_owner = [&play, &remove, &star, &name, &edit]
-                                            .into_iter()
+                                            .into_iter().chain(stop.iter())
                                             .find(|response| response.has_focus())
                                             .filter(|_| {
                                                 ui.input_mut(|input| {
@@ -2096,17 +2358,16 @@ impl App {
                                 });
                             }
                         });
-                    if reveal_grid {
-                        // The inner scroll area consumes the pad's scroll target.
-                        // Reveal its viewport in the page as well, so the whole pad fits.
-                        ui.scroll_to_rect(pads.inner_rect, None);
-                    }
                     if let Some((from, to)) = moved {
                         self.move_pad(from, to);
                     }
                 }
             },
         );
+        if large_pads != self.settings.large_pads {
+            self.settings.large_pads = large_pads;
+            self.touch();
+        }
         let add = add_header.as_ref().or(add_empty.as_ref());
         if add.is_some_and(|response| response.clicked()) {
             self.add_sounds(ui.ctx());
@@ -2114,14 +2375,13 @@ impl App {
         if let Some((index, keyboard)) = remove_index {
             self.remove_clip(index);
             if keyboard && let Some(scope) = pad_scope {
-                let filter = if self.settings.sounds.len() > SEARCH_FROM {
-                    self.pad_filter.trim().to_lowercase()
-                } else {
-                    String::new()
-                };
-                let mut remaining = self.settings.sounds.iter().enumerate().filter(|(_, pad)| {
-                    filter.is_empty() || pad.display_name().to_lowercase().contains(&filter)
-                });
+                let filter = self.pad_filter.trim().to_lowercase();
+                let mut remaining = self
+                    .settings
+                    .sounds
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pad)| self.pad_matches(pad, &filter));
                 let next = remaining
                     .clone()
                     .find(|(i, _)| *i >= index)
@@ -2146,6 +2406,53 @@ impl App {
     }
 }
 
+/// The live window is anchored at the right. Leave the trace empty until
+/// recording starts so this cannot be mistaken for a microphone preview.
+fn recording_monitor(ui: &mut egui::Ui, peaks: &[f32], color: Color32) {
+    let (axis, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.), egui::Sense::hover());
+    let wave = widgets::waveform(ui, peaks, Some(6 * PEAKS_PER_SECOND), 109., color).rect;
+    let rect = axis.union(wave);
+    let weak = ui.visuals().weak_text_color();
+    let p = ui.painter_at(rect);
+    p.rect_filled(
+        egui::Rect::from_min_max(rect.min, wave.right_top() + egui::vec2(0., 7.)),
+        6.,
+        ui.visuals().extreme_bg_color,
+    );
+    for tick in 0..=24 {
+        let x = rect.left() + 6. + (rect.width() - 12.) * tick as f32 / 24.;
+        let whole = tick % 4 == 0;
+        let y = rect.top() + if whole { 13. } else { 8. };
+        p.vline(
+            x,
+            rect.top() + 3. ..=y,
+            egui::Stroke::new(1., weak.gamma_multiply(0.54)),
+        );
+        if whole && (1..24).contains(&tick) {
+            p.vline(
+                x,
+                wave.top()..=rect.bottom() - 6.,
+                egui::Stroke::new(1., weak.gamma_multiply(0.13)),
+            );
+            p.text(
+                egui::pos2(x, y + 4.),
+                egui::Align2::CENTER_TOP,
+                format!("−{} s", 6 - tick / 4),
+                egui::FontId::monospace(10.5),
+                weak,
+            );
+        }
+    }
+    p.text(
+        rect.right_top() + egui::vec2(-9., 17.),
+        egui::Align2::RIGHT_TOP,
+        "Now",
+        egui::FontId::monospace(10.5),
+        weak,
+    );
+}
+
 /// "12.4 MB" for a byte count.
 fn file_size(bytes: u64) -> String {
     match bytes {
@@ -2159,10 +2466,42 @@ fn is_silent(peaks: &[f32]) -> bool {
     peaks.iter().all(|&p| p < 1e-3)
 }
 
-/// Show a search box above the pads once there are more than this many.
-const SEARCH_FROM: usize = 9;
 /// The shortest a trimmed clip can be, seconds.
 const MIN_TRIM: f32 = 0.05;
+
+fn draw_playback_progress(ui: &mut egui::Ui, width: f32, clip: Option<crate::dsp::ClipProgress>) {
+    // Reserve the same area when idle so the stop button stays in place.
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 36.), egui::Sense::hover());
+    let Some(clip) = clip else { return };
+    let fraction = clip.fraction.clamp(0., 1.);
+    let painter = ui.painter();
+    let ink = if clip.paused { AMBER } else { CYAN };
+    let line = egui::Rect::from_min_size(
+        rect.left_bottom() - egui::vec2(0., 9.),
+        egui::vec2(rect.width(), 5.),
+    );
+    painter.rect_filled(line, 3., ui.visuals().extreme_bg_color);
+    painter.rect_filled(
+        egui::Rect::from_min_size(line.min, egui::vec2(line.width() * fraction, line.height())),
+        3.,
+        ink,
+    );
+    let font = egui::FontId::monospace(12.);
+    painter.text(
+        rect.left_top(),
+        egui::Align2::LEFT_TOP,
+        clock_seconds(clip.duration * fraction),
+        font.clone(),
+        widgets::text_color(ui, ink),
+    );
+    painter.text(
+        rect.right_top(),
+        egui::Align2::RIGHT_TOP,
+        clock_seconds(clip.duration),
+        font,
+        ui.visuals().weak_text_color(),
+    );
+}
 
 /// Show milliseconds for very short clips, seconds below ten, then minutes.
 fn clock_seconds(seconds: f32) -> String {
@@ -2185,6 +2524,7 @@ fn trimmed_length(full: f32, start: f32, end: Option<f32>) -> f32 {
 
 #[derive(Clone, Copy, Default)]
 struct PadState<'a> {
+    large: bool,
     loading: bool,
     error: Option<&'a str>,
     playing: bool,
@@ -2209,6 +2549,16 @@ fn menu_control(ui: &mut egui::Ui, name: &str, widget: impl egui::Widget) -> egu
     .inner
 }
 
+struct PadControls {
+    play: egui::Response,
+    remove: egui::Response,
+    star: egui::Response,
+    name: egui::Response,
+    edit: egui::Response,
+    stop: Option<egui::Response>,
+    pad_rect: egui::Rect,
+}
+
 fn clip_pad(
     ui: &mut egui::Ui,
     index: usize,
@@ -2216,14 +2566,7 @@ fn clip_pad(
     width: f32,
     state: PadState,
     position: (usize, usize),
-) -> (
-    egui::Response,
-    egui::Response,
-    egui::Response,
-    egui::Response,
-    egui::Response,
-    bool,
-) {
+) -> PadControls {
     let playing = state.playing;
     let paused = !playing && state.progress.is_some();
     let failed = state.error.is_some() && !state.loading && !playing && !paused;
@@ -2244,8 +2587,10 @@ fn clip_pad(
         .extension()
         .map(|ext| ext.to_string_lossy().to_ascii_uppercase())
         .unwrap_or_else(|| "AUDIO".into());
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 108.0), egui::Sense::hover());
-    let body = egui::Rect::from_min_size(rect.min, egui::vec2(width, 76.0));
+    let extra = if state.large { 24. } else { 0. };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 108.0 + extra), egui::Sense::hover());
+    let body = egui::Rect::from_min_size(rect.min, egui::vec2(width, 76.0 + extra));
+    let name_left = rect.left() + 44. + extra * 0.6;
     let play_rect =
         egui::Rect::from_min_max(body.min, egui::pos2(body.right() - 28.0, body.bottom()));
     let remove_rect =
@@ -2256,8 +2601,8 @@ fn clip_pad(
         egui::Sense::click_and_drag(),
     );
     let name_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 43.0, rect.top() + 16.0),
-        egui::pos2(play_rect.right() - 2.0, rect.top() + 40.0),
+        egui::pos2(name_left - 1., rect.top() + 16.0 + extra * 0.5),
+        egui::pos2(play_rect.right() - 2.0, rect.top() + 40.0 + extra * 0.5),
     );
     let name_response = ui
         .interact(
@@ -2277,9 +2622,13 @@ fn clip_pad(
             format!("Rename {name}"),
         )
     });
+    let active = playing || paused || state.loading;
     let star_rect = egui::Rect::from_min_max(
         egui::pos2(rect.left() + 8.0, body.bottom() + 2.0),
-        egui::pos2(rect.right() - 57.0, rect.bottom() - 6.0),
+        egui::pos2(
+            rect.right() - if active { 106. } else { 57. },
+            rect.bottom() - 6.0,
+        ),
     );
     let edit_rect = egui::Rect::from_min_max(
         egui::pos2(rect.right() - 53.0, body.bottom() + 2.0),
@@ -2319,6 +2668,25 @@ fn clip_pad(
         ui.id().with(("sound_edit", path)),
         egui::Sense::click(),
     );
+    let stop = active.then(|| {
+        let area = edit_rect.translate(egui::vec2(-49., 0.));
+        let response = ui
+            .interact(
+                area,
+                ui.id().with(("sound_stop", path)),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Stop just this pad and reset playback");
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                format!("Stop {name}"),
+            )
+        });
+        response
+    });
     edit_response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -2345,7 +2713,6 @@ fn clip_pad(
         .renaming
         .then(|| ui.ctx().read_response(ui.id().with(("rename_pad", path))))
         .flatten();
-    let mut reveal_page = false;
     if let Some(response) = [
         &play_response,
         &remove_response,
@@ -2354,6 +2721,7 @@ fn clip_pad(
         &edit_response,
     ]
     .into_iter()
+    .chain(stop.iter())
     .chain(rename_response.iter())
     .find(|response| response.has_focus())
     {
@@ -2393,13 +2761,13 @@ fn clip_pad(
             remaining > 0
         }) && ui.input(|input| !input.pointer.any_down() && !input.pointer.any_released())
         {
-            reveal_page = !ui.clip_rect().contains_rect(rect);
             ui.scroll_to_rect(rect, None);
             ui.ctx().request_repaint();
         }
     }
 
     let visuals = ui.visuals();
+    let tint = pad_color(pad.color);
     let accent = if state.loading {
         CYAN
     } else if playing {
@@ -2409,23 +2777,19 @@ fn clip_pad(
     } else if failed {
         RED
     } else {
-        CYAN
+        tint
     };
-    let pad_base_fill = if visuals.dark_mode {
-        Color32::from_rgb(29, 33, 44)
-    } else {
-        Color32::from_rgb(246, 248, 252)
-    };
+    let base = visuals
+        .widgets
+        .inactive
+        .weak_bg_fill
+        .lerp_to_gamma(tint, 0.045);
     let fill = if playing || paused || state.loading || failed {
-        accent.gamma_multiply(0.14)
+        base.lerp_to_gamma(accent, 0.12)
     } else if play_response.hovered() {
-        if visuals.dark_mode {
-            Color32::from_rgb(35, 41, 54)
-        } else {
-            Color32::from_rgb(238, 244, 252)
-        }
+        visuals.widgets.hovered.weak_bg_fill
     } else {
-        pad_base_fill
+        base
     };
     let border = if drop_here {
         AMBER
@@ -2457,8 +2821,17 @@ fn clip_pad(
         );
     }
 
-    let center = egui::pos2(rect.left() + 23.0, body.center().y);
-    painter.circle_filled(center, 13.5, accent);
+    let center = egui::pos2(rect.left() + 23.0 + extra * 0.3, body.center().y);
+    let idle = !playing && !paused && !state.loading && !failed && !play_response.hovered();
+    let disc = if idle && visuals.dark_mode {
+        visuals.extreme_bg_color.lerp_to_gamma(tint, 0.16)
+    } else {
+        accent
+    };
+    painter.circle_filled(center, 15.0 + extra * 0.25, disc);
+    let accent_line =
+        egui::Rect::from_min_size(rect.min + egui::vec2(10., 5.), egui::vec2(30. + extra, 2.5));
+    painter.rect_filled(accent_line, 2., tint);
     if state.loading {
         painter.rect_filled(
             egui::Rect::from_center_size(center, egui::vec2(8.5, 8.5)),
@@ -2478,19 +2851,30 @@ fn clip_pad(
                 egui::pos2(center.x + 6.0, center.y),
                 egui::pos2(center.x - 2.5, center.y + 5.2),
             ],
-            Color32::from_gray(18),
+            if idle && visuals.dark_mode {
+                tint
+            } else {
+                Color32::from_gray(18)
+            },
             egui::Stroke::NONE,
         ));
     }
 
     let text_area = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 44.0, rect.top() + 8.0),
+        egui::pos2(name_left, rect.top() + 8.0),
         egui::pos2(rect.right() - 32.0, body.bottom() - 8.0),
     );
     let text_painter = painter.with_clip_rect(text_area);
     let paint_text = |text: String, y: f32, size: f32, color| {
-        let mut job =
-            egui::text::LayoutJob::simple_singleline(text, egui::FontId::proportional(size), color);
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            text,
+            if size >= 14. {
+                widgets::heading(ui, size)
+            } else {
+                egui::FontId::proportional(size)
+            },
+            color,
+        );
         job.wrap = egui::text::TextWrapping::truncate_at_width(text_area.width());
         let galley = text_painter.layout_job(job);
         text_painter.galley(
@@ -2505,8 +2889,8 @@ fn clip_pad(
         }
         paint_text(
             name.clone(),
-            30.0,
-            14.0,
+            30.0 + extra * 0.5,
+            if state.large { 17. } else { 14. },
             if name_response.hovered() || name_response.has_focus() {
                 widgets::text_color(ui, CYAN)
             } else {
@@ -2558,7 +2942,12 @@ fn clip_pad(
         );
         painter.rect_filled(done, 1.5, accent);
     }
-    paint_text(detail, 55.0, 11.0, widgets::text_color(ui, detail_color));
+    paint_text(
+        detail,
+        55.0 + extra * 0.5,
+        if state.large { 12.5 } else { 11. },
+        widgets::text_color(ui, detail_color),
+    );
     painter.line_segment(
         [
             egui::pos2(remove_rect.left(), rect.top() + 8.0),
@@ -2599,12 +2988,12 @@ fn clip_pad(
         star_rect,
         4.0,
         if state.starred {
-            AMBER.gamma_multiply(0.13)
+            visuals.extreme_bg_color
         } else {
             star_visuals.weak_bg_fill
         },
         if state.starred {
-            egui::Stroke::new(1.0, AMBER)
+            egui::Stroke::NONE
         } else {
             star_visuals.bg_stroke
         },
@@ -2629,6 +3018,28 @@ fn clip_pad(
         egui::FontId::proportional(11.0),
         star_color,
     );
+    if let Some(stop) = &stop {
+        let color = widgets::text_color(ui, RED);
+        let bg = visuals
+            .extreme_bg_color
+            .lerp_to_gamma(RED, if stop.hovered() { 0.23 } else { 0.10 });
+        painter.rect_filled(stop.rect, 4., bg);
+        painter.text(
+            stop.rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Stop",
+            widgets::heading(ui, 11.5),
+            color,
+        );
+        if stop.has_focus() {
+            painter.rect_stroke(
+                stop.rect.expand(2.),
+                6.,
+                visuals.selection.stroke,
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
     let edit_visuals = ui.style().interact(&edit_response);
     painter.rect(
         edit_rect,
@@ -2652,7 +3063,7 @@ fn clip_pad(
         egui::FontId::proportional(11.0),
         edit_visuals.text_color(),
     );
-    let edit_response = edit_response.on_hover_text("Change clip volume and trim");
+    let edit_response = edit_response.on_hover_text("Edit volume, trim, color and hotkey");
     let star_response = star_response.on_hover_text(if state.starred {
         "Remove this pad from the strip"
     } else {
@@ -2672,14 +3083,15 @@ fn clip_pad(
         file_name(path)
     ));
     let name_response = name_response.on_hover_text(format!("{name}\nClick to rename"));
-    (
-        play_response,
-        remove_response,
-        star_response,
-        name_response,
-        edit_response,
-        reveal_page,
-    )
+    PadControls {
+        play: play_response,
+        remove: remove_response,
+        star: star_response,
+        name: name_response,
+        edit: edit_response,
+        stop,
+        pad_rect: rect,
+    }
 }
 
 #[cfg(test)]
@@ -3026,7 +3438,13 @@ mod tests {
             );
             responses.unwrap()
         };
-        let (play, remove, star, name, _edit, _) = frame(Vec::new());
+        let PadControls {
+            play,
+            remove,
+            star,
+            name,
+            ..
+        } = frame(Vec::new());
         assert!(play.rect.right() <= remove.rect.left());
         assert!(star.rect.top() >= play.rect.bottom() && star.rect.top() >= remove.rect.bottom());
         for (pos, expected) in [
@@ -3047,7 +3465,13 @@ mod tests {
                     modifiers: egui::Modifiers::NONE,
                 },
             ]);
-            let (play, remove, star, name, _edit, _) = frame(vec![egui::Event::PointerButton {
+            let PadControls {
+                play,
+                remove,
+                star,
+                name,
+                ..
+            } = frame(vec![egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
                 pressed: false,
@@ -6320,13 +6744,7 @@ mod tests {
                             .count();
                         assert_eq!(
                             columns,
-                            if zoom == 1.0 {
-                                3
-                            } else if zoom == 1.25 {
-                                2
-                            } else {
-                                1
-                            },
+                            if zoom == 1.0 { 3 } else { 2 },
                             "the grid reflows at {zoom}"
                         );
                         for (index, (role, label)) in controls.into_iter().enumerate() {

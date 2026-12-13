@@ -115,7 +115,7 @@ fn main_status_focus_survives_resizing_status_and_page_changes() {
 }
 
 #[test]
-#[ignore = "writes sidebar navigation focus screenshots; needs Python with Pillow"]
+#[ignore = "writes top navigation focus screenshots; needs Python with Pillow"]
 fn snapshot_main_status_navigation_keyboard() {
     for (dark, theme) in [(true, "dark"), (false, "light")] {
         let size = egui::vec2(700.0, 420.0) / 1.5;
@@ -412,7 +412,7 @@ fn assert_visible(output: &egui::FullOutput, target: NodeId, size: egui::Vec2) {
 }
 
 #[test]
-fn sidebar_navigation_stays_reachable_above_device_and_save_warnings() {
+fn top_navigation_stays_reachable_above_device_and_save_warnings() {
     for zoom in [1.0, 1.25, 1.5] {
         let size = egui::vec2(700.0, 420.0) / zoom;
         for dark in [true, false] {
@@ -456,7 +456,8 @@ fn sidebar_navigation_stays_reachable_above_device_and_save_warnings() {
                         let text_visible = output.shapes.iter().any(|shape| match &shape.shape {
                             egui::Shape::Text(text)
                                 if text.galley.text() == page.title()
-                                    && text.visual_bounding_rect().right() < SIDEBAR_WIDTH =>
+                                    && text.visual_bounding_rect().bottom()
+                                        <= console::nav_height(size) =>
                             {
                                 shape.clip_rect.contains_rect(text.visual_bounding_rect())
                             }
@@ -479,7 +480,7 @@ fn sidebar_navigation_stays_reachable_above_device_and_save_warnings() {
 }
 
 #[test]
-fn sidebar_navigation_focus_follows_new_status_warnings() {
+fn top_navigation_focus_follows_new_status_warnings() {
     let size = egui::vec2(700.0, 420.0) / 1.5;
     for dark in [true, false] {
         for passes in [1, 2] {
@@ -514,7 +515,8 @@ fn sidebar_navigation_focus_follows_new_status_warnings() {
                 let painted = output.shapes.iter().any(|shape| match &shape.shape {
                     egui::Shape::Text(text)
                         if text.galley.text() == page.title()
-                            && text.visual_bounding_rect().right() < SIDEBAR_WIDTH =>
+                            && text.visual_bounding_rect().bottom()
+                                <= console::nav_height(size) =>
                     {
                         shape.clip_rect.contains_rect(egui::Rect::from_min_max(
                             egui::pos2(rect.x0 as f32, rect.y0 as f32),
@@ -529,7 +531,8 @@ fn sidebar_navigation_focus_follows_new_status_warnings() {
                     .filter_map(|shape| match &shape.shape {
                         egui::Shape::Text(text)
                             if text.galley.text() == page.title()
-                                && text.visual_bounding_rect().right() < SIDEBAR_WIDTH =>
+                                && text.visual_bounding_rect().bottom()
+                                    <= console::nav_height(size) =>
                         {
                             Some(shape.clip_rect)
                         }

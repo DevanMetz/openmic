@@ -2,7 +2,9 @@
 //! module; routing rules live in `routes`.
 
 mod clips;
+mod console;
 mod durations;
+mod effects;
 #[cfg(test)]
 mod external_actions;
 mod mic_tab;
@@ -24,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, Sender};
-use eframe::egui::{self, CentralPanel, Color32, RichText, ScrollArea, Slider, ViewportCommand};
+use eframe::egui::{self, Color32, RichText, Slider, ViewportCommand};
 
 use crate::config::{self, Settings};
 use crate::default_mic;
@@ -40,14 +42,14 @@ use crate::viz;
 use crate::widgets;
 use routes::{cable_input, choose_routes_with_monitors};
 
-pub(crate) const CYAN: Color32 = Color32::from_rgb(0x38, 0xbd, 0xf8);
-pub(crate) const GREEN: Color32 = Color32::from_rgb(0x22, 0xc5, 0x5e);
-pub(crate) const AMBER: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
-pub(crate) const VIOLET: Color32 = Color32::from_rgb(0xa7, 0x8b, 0xfa);
-pub(crate) const RED: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
-pub(crate) const MUTED: Color32 = Color32::from_rgb(0x94, 0xa3, 0xb8);
+pub(crate) const CYAN: Color32 = Color32::from_rgb(0x46, 0xe3, 0xc0);
+pub(crate) const GREEN: Color32 = Color32::from_rgb(0x85, 0xe9, 0x99);
+pub(crate) const AMBER: Color32 = Color32::from_rgb(0xff, 0xc3, 0x69);
+pub(crate) const VIOLET: Color32 = Color32::from_rgb(0x9f, 0xb1, 0xff);
+pub(crate) const RED: Color32 = Color32::from_rgb(0xff, 0x80, 0x83);
+pub(crate) const MUTED: Color32 = Color32::from_rgb(0xa4, 0xb2, 0xc0);
 
-/// A page of the main window, chosen in the sidebar.
+/// A page of the main window, chosen in the top navigation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Voice,
@@ -200,6 +202,7 @@ pub struct App {
     pad_durations: durations::Durations,
     /// The soundboard's search text.
     pad_filter: String,
+    pad_view: sound_tab::PadView,
     /// A strip pad to reveal and focus when the board next draws.
     pad_to_reveal: Option<PathBuf>,
     /// A clip name being edited, separate from its saved display name.
@@ -394,6 +397,7 @@ impl App {
             pad_progress: HashMap::new(),
             pad_durations: durations::Durations::default(),
             pad_filter: String::new(),
+            pad_view: sound_tab::PadView::All,
             pad_to_reveal: None,
             renaming_pad: None,
             trim_clip: None,
@@ -461,6 +465,7 @@ impl App {
     fn params(&self) -> Params {
         let s = &self.settings;
         Params {
+            effects: s.effects.bounded(),
             model: s.model,
             strength: s.strength.clamp(0.0, 1.0),
             input_gain: dsp::db_to_gain(
@@ -1718,7 +1723,7 @@ impl eframe::App for App {
             33
         } else if !self.hidden && self.engine.is_some() {
             // Static pages (Settings, idle Soundboard/Dictation/Record): keep
-            // the sidebar output meter smooth without burning 30 fps GPU work.
+            // the console meters smooth without burning 30 fps GPU work.
             100
         } else if self.dirty_since.is_some() || active_job {
             150
@@ -1757,43 +1762,7 @@ impl eframe::App for App {
         self.capture_hotkey(&ctx);
         self.update_running_status();
 
-        let dark = ui.visuals().dark_mode;
-        let sidebar_frame = egui::Frame::side_top_panel(ui.style())
-            .fill(widgets::sidebar_fill(dark))
-            .inner_margin(egui::Margin::symmetric(8, 8))
-            .stroke(egui::Stroke::new(1.0, widgets::hairline(dark)));
-        egui::Panel::left("sidebar")
-            .resizable(false)
-            .exact_size(SIDEBAR_WIDTH)
-            .frame(sidebar_frame)
-            .show(ui, |ui| self.draw_sidebar(ui));
-
-        CentralPanel::default().show(ui, |ui| {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.heading(self.page.title());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.draw_update_status(ui);
-                });
-            });
-            ui.separator();
-            // The window can be shorter than a page (a small laptop
-            // screen): pages scroll, the sidebar stays put.
-            let scroll = &mut ui.spacing_mut().scroll;
-            scroll.floating = true;
-            scroll.floating_width = 3.0;
-            scroll.dormant_handle_opacity = 0.65;
-            ScrollArea::vertical()
-                .id_salt(self.page.title())
-                .auto_shrink([false; 2])
-                .show(ui, |ui| match self.page {
-                    Page::Voice => self.draw_mic_tab(ui),
-                    Page::Soundboard => self.draw_sound_tab(ui),
-                    Page::Record => self.draw_record_page(ui),
-                    Page::Dictation => self.draw_dictation_page(ui),
-                    Page::Settings => self.draw_settings_tab(ui),
-                });
-        });
+        self.draw_console(ui);
         if self.page != Page::Soundboard {
             self.close_trim_editor();
         }
@@ -1811,362 +1780,6 @@ impl eframe::App for App {
             data.insert_temp(egui::Id::new("keyboard-focus"), focused);
             data.insert_temp(capture, self.capturing.is_some());
         });
-    }
-}
-
-/// Width of the sidebar, points.
-const SIDEBAR_WIDTH: f32 = 176.0;
-
-fn sidebar_nav_item(
-    ui: &mut egui::Ui,
-    selected: bool,
-    icon: widgets::NavIcon,
-    label: &str,
-    accent_override: Option<Color32>,
-) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
-    let visuals = ui.visuals();
-    let dark = visuals.dark_mode;
-    let accent = accent_override.unwrap_or(CYAN);
-    let fill = if selected {
-        if dark {
-            accent.gamma_multiply(0.15)
-        } else {
-            accent.gamma_multiply(0.14)
-        }
-    } else if response.hovered() {
-        visuals.widgets.hovered.weak_bg_fill
-    } else {
-        Color32::TRANSPARENT
-    };
-    let painter = ui.painter();
-    if fill != Color32::TRANSPARENT {
-        painter.rect_filled(rect, 7.0, fill);
-    }
-    if selected {
-        let bar = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 3.5, rect.center().y),
-            egui::vec2(3.0, 14.0),
-        );
-        painter.rect_filled(bar, 1.5, accent);
-    }
-    if response.has_focus() {
-        painter.rect_stroke(
-            rect,
-            7.0,
-            visuals.selection.stroke,
-            egui::StrokeKind::Inside,
-        );
-    }
-    let icon_color = if selected || accent_override.is_some() {
-        widgets::text_color(ui, accent)
-    } else if response.hovered() {
-        visuals.text_color()
-    } else {
-        visuals.weak_text_color()
-    };
-    widgets::paint_nav_icon(
-        painter,
-        egui::pos2(rect.left() + 18.0, rect.center().y),
-        icon,
-        icon_color,
-    );
-    let text_color = if selected {
-        visuals.strong_text_color()
-    } else if response.hovered() {
-        visuals.text_color()
-    } else {
-        visuals.text_color().gamma_multiply(0.88)
-    };
-    let text_area = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 33.0, rect.top()),
-        egui::pos2(rect.right() - 4.0, rect.bottom()),
-    );
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        label.to_owned(),
-        egui::FontId::proportional(13.0),
-        text_color,
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(text_area.width().max(1.0));
-    let galley = painter.layout_job(job);
-    painter.galley(
-        egui::pos2(text_area.left(), rect.center().y - galley.size().y / 2.0),
-        galley,
-        text_color,
-    );
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-impl App {
-    /// Navigation above; below, what matters on every page: whether Discord
-    /// hears you, your level, Mute and Start/Stop.
-    fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let (mark, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
-            let accent = if self.engine.is_some() {
-                if self.settings.mute { RED } else { GREEN }
-            } else {
-                CYAN
-            };
-            widgets::paint_brand_mark(ui.painter(), mark, accent);
-            ui.label(RichText::new("OpenMic").strong().size(16.0));
-            self.draw_version(ui);
-        });
-        if cfg!(debug_assertions) {
-            ui.label(
-                RichText::new("dev build")
-                    .small()
-                    .color(widgets::text_color(ui, AMBER)),
-            )
-            .on_hover_text("Built without --release: slower, and never updates itself");
-        }
-        ui.add_space(8.0);
-        let navigation_height =
-            (ui.available_height() - self.status_panel_height(ui) - ui.spacing().item_spacing.y)
-                .max(0.0);
-        let navigation_layout = egui::vec2(ui.available_width(), navigation_height);
-        let navigation_layout_id =
-            egui::Id::new(("sidebar-navigation-layout", ui.ctx().viewport_id()));
-        let navigation_reflowed = ui.data_mut(|data| {
-            let previous = data.get_temp::<egui::Vec2>(navigation_layout_id);
-            data.insert_temp(navigation_layout_id, navigation_layout);
-            previous.is_some_and(|previous| previous != navigation_layout)
-        });
-        ScrollArea::vertical()
-            .id_salt("sidebar-navigation")
-            .max_height(navigation_height)
-            .min_scrolled_height(0.0)
-            .auto_shrink([false, true])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                for page in Page::ALL {
-                    let (label, dot_accent) = match page {
-                        Page::Record
-                            if self.recorder.as_ref().is_some_and(Recorder::is_stopping) =>
-                        {
-                            ("Record  • finishing".to_owned(), Some(CYAN))
-                        }
-                        Page::Record if self.recorder.is_some() => {
-                            ("Record  ⏺ REC".to_owned(), Some(RED))
-                        }
-                        Page::Dictation
-                            if self
-                                .dictating
-                                .as_ref()
-                                .is_some_and(|recording| recording.recorder.is_stopping()) =>
-                        {
-                            ("Dictation  • finishing".to_owned(), Some(CYAN))
-                        }
-                        Page::Dictation if self.dictating.is_some() => {
-                            ("Dictation  • listening".to_owned(), Some(AMBER))
-                        }
-                        _ => (page.title().to_owned(), None),
-                    };
-                    let selected = self.page == page;
-                    let response = sidebar_nav_item(ui, selected, page.icon(), &label, dot_accent);
-                    widgets::scroll_on_focus(&response);
-                    if navigation_reflowed
-                        && response.has_focus()
-                        && ui.input(|input| {
-                            !input.pointer.any_down() && !input.pointer.any_released()
-                        })
-                    {
-                        response.scroll_to_me(Some(egui::Align::Center));
-                    }
-                    if response.clicked() {
-                        self.finish_pad_rename(true);
-                        if !selected {
-                            self.cancel_capture();
-                        }
-                        self.page = page;
-                    }
-                }
-                // Keep the final button's focus outline inside fractional-height viewports.
-                ui.add_space(1.0);
-            });
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.add_space(2.0);
-            self.draw_status_panel(ui);
-        });
-    }
-
-    fn status_panel_height(&self, ui: &mut egui::Ui) -> f32 {
-        // Measure only readonly content; the processing buttons run once in the real panel.
-        let mut measure = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("status-size")
-                .layout(egui::Layout::bottom_up(egui::Align::Min))
-                .invisible()
-                .sizing_pass(),
-        );
-        measure.add_space(2.0);
-        egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(6, 5))
-            .show(&mut measure, |ui| {
-                ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 26.0),
-                    egui::Sense::hover(),
-                );
-                ui.add_space(4.0);
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
-                ui.add_space(4.0);
-                self.draw_status_details(ui);
-            });
-        measure.min_rect().height()
-    }
-
-    fn draw_status_panel(&mut self, ui: &mut egui::Ui) {
-        let dark = ui.visuals().dark_mode;
-        egui::Frame::new()
-            .fill(ui.visuals().faint_bg_color)
-            .stroke(egui::Stroke::new(1.0, widgets::hairline(dark)))
-            .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(6, 5))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                // Laid out bottom-up: the last widget added is the top one.
-                ui.horizontal(|ui| {
-                    let running = self.running();
-                    let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-                    let start = egui::Button::new(
-                        RichText::new(if running { "Stop" } else { "Start" })
-                            .strong()
-                            .color(Color32::from_gray(16)),
-                    )
-                    .corner_radius(egui::CornerRadius::same(6))
-                    .fill(if running { RED } else { GREEN });
-                    let start = ui.add_sized([width, 26.0], start);
-                    self.restore_settings_retry_focus(&start, true);
-                    if start.clicked() {
-                        widgets::finish_keyboard_activation(ui.ctx());
-                        self.toggle_running();
-                        ui.ctx().request_repaint();
-                    }
-                    let muted = self.settings.mute;
-                    let mute = egui::Button::new(
-                        RichText::new(if muted { "Unmute" } else { "Mute" })
-                            .strong()
-                            .color(if muted {
-                                Color32::from_gray(16)
-                            } else {
-                                ui.visuals().text_color()
-                            }),
-                    )
-                    .corner_radius(egui::CornerRadius::same(6))
-                    .fill(if muted {
-                        RED
-                    } else {
-                        ui.visuals().widgets.inactive.weak_bg_fill
-                    });
-                    if ui
-                        .add_sized([width, 26.0], mute)
-                        .on_hover_text("Silence your voice; the soundboard still plays")
-                        .clicked()
-                    {
-                        widgets::finish_keyboard_activation(ui.ctx());
-                        self.settings.mute = !muted;
-                        self.apply_live();
-                        ui.ctx().request_repaint();
-                    }
-                });
-                ui.add_space(4.0);
-                // Combined output after the soundboard mix.
-                let level = self.engine.as_ref().map(|e| e.stats().out_peak);
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 6.0),
-                    egui::Sense::hover(),
-                );
-                let painter = ui.painter();
-                painter.rect(
-                    rect,
-                    3.0,
-                    ui.visuals().extreme_bg_color,
-                    egui::Stroke::new(1.0, widgets::hairline(dark)),
-                    egui::StrokeKind::Inside,
-                );
-                let inner = rect.shrink(1.0);
-                if let Some(peak) = level {
-                    let db = (20.0 * peak.max(1e-6).log10()).clamp(-60.0, 0.0);
-                    let frac = (db + 60.0) / 60.0;
-                    if frac > 0.005 {
-                        let fill = egui::Rect::from_min_max(
-                            inner.min,
-                            egui::pos2(inner.left() + inner.width() * frac, inner.bottom()),
-                        );
-                        let color = if db > -6.0 {
-                            RED
-                        } else if db > -18.0 {
-                            AMBER
-                        } else {
-                            GREEN
-                        };
-                        painter.rect_filled(fill, 2.0, color);
-                    }
-                }
-                for tick in [0.7, 0.9] {
-                    let x = inner.left() + inner.width() * tick;
-                    painter.line_segment(
-                        [egui::pos2(x, inner.top()), egui::pos2(x, inner.bottom())],
-                        egui::Stroke::new(1.0, ui.visuals().faint_bg_color.gamma_multiply(0.7)),
-                    );
-                }
-                ui.add_space(4.0);
-                self.draw_status_details(ui);
-            });
-    }
-
-    fn draw_status_details(&self, ui: &mut egui::Ui) {
-        if let Some(error) = &self.save_error {
-            ui.label(
-                RichText::new("Settings not saved · retrying…")
-                    .small()
-                    .color(widgets::text_color(ui, RED)),
-            )
-            .on_hover_text(error);
-        }
-        // Details beyond the state line ("Running · voice 42%", a warning).
-        if self.status.0 != "Stopped" {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&self.status.0)
-                        .small()
-                        .color(widgets::text_color(ui, self.status.1)),
-                )
-                .wrap(),
-            );
-        }
-        if self.default_mic_sync.attempted.is_some() {
-            ui.colored_label(widgets::text_color(ui, AMBER), "Default mic change pending");
-        }
-        if self.waiting_for_device {
-            ui.weak("Stop cancels the wait");
-        }
-        let output = self.settings.output.trim();
-        let live = if output.is_empty() {
-            "Processing".to_owned()
-        } else {
-            format!("To {output}")
-        };
-        let (state, color) = match (self.engine.is_some(), self.settings.mute) {
-            (true, true) => ("Muted", RED),
-            (true, false) => (live.as_str(), GREEN),
-            (false, _) if self.waiting_for_device => ("Waiting for a device", AMBER),
-            (false, _) => ("Stopped", MUTED),
-        };
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!("• {state}"))
-                    .strong()
-                    .color(widgets::text_color(ui, color)),
-            )
-            .truncate(),
-        )
-        .on_hover_text(state);
     }
 }
 
@@ -4074,13 +3687,13 @@ mod tests {
                 .find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text)
                         if text.galley.text() == destination.title()
-                            && text.visual_bounding_rect().right() < SIDEBAR_WIDTH =>
+                            && text.visual_bounding_rect().top() < 56.0 =>
                     {
                         Some(text.visual_bounding_rect().center())
                     }
                     _ => None,
                 })
-                .expect("sidebar navigation");
+                .expect("top navigation");
             let button = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -4337,43 +3950,109 @@ mod tests {
     }
 
     /// A 1080p laptop at 150% has about 690 points of height: every page
-    /// must keep the sidebar's navigation and status panel on screen, at
-    /// that size and at the natural one.
+    /// must keep the navigation, both meters and transport in view.
     #[test]
-    fn every_page_keeps_the_sidebar_and_status_on_screen() {
-        for size in [egui::vec2(700.0, 420.0), egui::vec2(760.0, 880.0)] {
+    fn each_page_keeps_the_transport_and_navigation_in_view() {
+        for size in [
+            egui::vec2(700.0, 420.0),
+            egui::vec2(760.0, 880.0),
+            egui::vec2(1100.0, 740.0),
+        ] {
             for page in Page::ALL {
                 let mut app = App::stopped(Settings::default());
                 app.page = page;
                 let (texts, _) = render(&mut app, size);
                 let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-                for needle in ["OpenMic", "Voice", "Settings", "• Stopped", "Start", "Mute"] {
-                    let rect = visible(&texts, needle)
-                        .unwrap_or_else(|| panic!("{needle} missing on {page:?} at {size:?}"));
+                let nav = console::nav_height(size);
+                let mut edge = 0.0;
+                for name in [
+                    "OpenMic",
+                    "Voice",
+                    "Soundboard",
+                    "Record",
+                    "Dictation",
+                    "Settings",
+                ] {
+                    let r = visible(&texts, name)
+                        .unwrap_or_else(|| panic!("missing {name} at {size:?}"));
                     assert!(
-                        screen.contains_rect(*rect),
-                        "{needle} off screen on {page:?} at {size:?}: {rect:?}"
+                        screen.contains_rect(*r) && r.bottom() <= nav && r.left() >= edge,
+                        "{page:?} {name} in top navigation at {size:?} {r:?}"
                     );
-                    assert!(
-                        rect.right() < SIDEBAR_WIDTH + 4.0 || needle == "Voice",
-                        "{needle} is in the sidebar: {rect:?}"
-                    );
+                    edge = r.right();
                 }
-                let start = visible(&texts, "Start").unwrap();
+                let mut edge = 0.0;
+                for name in ["• Stopped", "MIC", "Start", "Mute"] {
+                    let r = visible(&texts, name).unwrap();
+                    assert!(
+                        screen.contains_rect(*r)
+                            && r.top() > nav
+                            && r.left() >= edge
+                            && r.bottom() < nav + 105.0,
+                        "{page:?} {name} in transport at {size:?} {r:?}"
+                    );
+                    edge = r.right();
+                }
+                let mix = visible(&texts, "MIX").unwrap();
                 assert!(
-                    start.bottom() > size.y - 40.0,
-                    "the status panel sits at the bottom: {start:?}"
-                );
-                let title = texts
-                    .iter()
-                    .filter(|(t, _)| t == page.title())
-                    .map(|(_, r)| r)
-                    .find(|r| r.left() > SIDEBAR_WIDTH);
-                assert!(
-                    title.is_some(),
-                    "{page:?} shows its title beside the sidebar"
+                    mix.top() > visible(&texts, "MIC").unwrap().bottom()
+                        && mix.right() < visible(&texts, "Start").unwrap().left()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn muted_voice_and_playing_mix_are_distinct_on_every_page() {
+        let mut app = App::stopped(Settings {
+            microphone: "Studio mic".into(),
+            output: "CABLE Input".into(),
+            mute: true,
+            ..Default::default()
+        });
+        app.engine = Some(Engine::for_test());
+        app.engine
+            .as_ref()
+            .unwrap()
+            .set_meter_levels_for_test(0., 0.5, 0.);
+        for page in Page::ALL {
+            app.page = page;
+            let (texts, _) = render(&mut app, egui::vec2(1100., 780.));
+            let mic = visible(&texts, "MIC").unwrap();
+            let mix = visible(&texts, "MIX").unwrap();
+            let silent = visible(&texts, "— dB").unwrap();
+            let playing = visible(&texts, "-6.0 dB").unwrap();
+            assert!((mic.center().y - silent.center().y).abs() < 4.);
+            assert!((mix.center().y - playing.center().y).abs() < 4.);
+            assert!(visible(&texts, "• Muted").is_some());
+            assert!(visible(&texts, "Unmute").is_some());
+            assert_eq!(app.hold[0], -60.);
+            assert!((app.hold[1] + 6.02).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn console_reflows_devices_and_processing_without_hiding_controls() {
+        let mut app = App::stopped(Settings {
+            microphone: "Studio mic".into(),
+            output: "CABLE Input".into(),
+            ..Default::default()
+        });
+        app.settings.setup.dismissed = true;
+        app.inputs.push(app.settings.microphone.clone());
+        app.outputs.push(app.settings.output.clone());
+        for size in [egui::vec2(1100., 780.), egui::vec2(760., 1400.)] {
+            let (texts, _) = render(&mut app, size);
+            let devices = visible(&texts, "ROUTING").unwrap();
+            let chain = visible(&texts, "VOICE PROCESSING").unwrap();
+            if size.x > 900. {
+                assert!(devices.right() < chain.left());
+                assert!((devices.top() - chain.top()).abs() < 1.);
+            } else {
+                assert!(devices.bottom() < chain.top());
+            }
+            assert!(visible(&texts, "Hear yourself").unwrap().bottom() < size.y);
+            assert!(visible(&texts, "Test my mic").unwrap().bottom() < size.y);
         }
     }
 
@@ -4483,6 +4162,7 @@ mod tests {
         let sources = [
             ("gui/clips.rs", include_str!("clips.rs")),
             ("gui/mod.rs", include_str!("mod.rs")),
+            ("gui/console.rs", include_str!("console.rs")),
             ("gui/mic_tab.rs", include_str!("mic_tab.rs")),
             ("gui/mic_test.rs", include_str!("mic_test.rs")),
             ("gui/overlay.rs", include_str!("overlay.rs")),
@@ -4632,7 +4312,10 @@ mod tests {
                 "PROCESSING",
                 "Noise reduction",
             ] {
-                assert!(visible(&texts, gone).is_none(), "{gone} should be gone");
+                assert!(
+                    !texts.iter().any(|(text, _)| text == gone),
+                    "{gone} should be gone"
+                );
             }
         }
     }
@@ -4722,7 +4405,7 @@ mod tests {
         });
         let (texts, _) = render(&mut app, egui::vec2(760.0, 1400.0));
         let routing = *visible(&texts, "ROUTING").expect("routing on the Voice page");
-        let rows = *visible(&texts, "YOUR VOICE, STEP BY STEP").unwrap();
+        let rows = *visible(&texts, "VOICE PROCESSING").unwrap();
         assert!(
             routing.top() < rows.top(),
             "devices first, then what happens to your voice"
@@ -4782,13 +4465,11 @@ mod tests {
             app.updater.set_status_for_test(status);
             let (texts, _) = render(&mut app, egui::vec2(700.0, 420.0));
             let rect = visible(&texts, needle).unwrap_or_else(|| panic!("{needle} not shown"));
+            let page = visible(&texts, "Voice").unwrap();
+            let start = visible(&texts, "Start").unwrap();
             assert!(
-                rect.top() < 60.0,
-                "{needle} belongs in the title row: {rect:?}"
-            );
-            assert!(
-                visible(&texts, "Clean voice").is_none(),
-                "the tagline gives way to {needle}"
+                rect.top() > page.bottom() && rect.bottom() < start.top(),
+                "{needle} should fit between navigation and transport: {rect:?}"
             );
         }
     }
@@ -4870,12 +4551,12 @@ mod tests {
                 .expect("the failed release can be retried directly");
             let title = &texts
                 .iter()
-                .find(|(text, rect)| text == "Soundboard" && rect.left() >= SIDEBAR_WIDTH)
+                .find(|(text, rect)| text == "Soundboard" && rect.top() < 38.0)
                 .unwrap()
                 .1;
             assert!(error.top() < 60.0 && retry.top() < 60.0);
             assert!(
-                title.right() < error.left() && error.right() < retry.left(),
+                title.bottom() < error.top() && error.right() < retry.left(),
                 "header controls overlap"
             );
             assert!(visible(&texts, "Couldn't check for updates").is_none());

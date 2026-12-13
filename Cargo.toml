@@ -1,6 +1,6 @@
 [package]
 name = "openmic"
-version = "0.18.0"
+version = "0.19.0"
 edition = "2024"
 description = "Native real-time microphone cleaner and soundboard for Windows and Linux"
 license = "MIT"

@@ -20,6 +20,7 @@ Audio stays on your computer. Nothing is kept unless you use **Record** or speec
 - Low, steady latency: output queues hold ~25 ms and track clock drift between devices, so the delay never creeps up over a long session
 - Audio threads run in Windows' Pro Audio scheduling class, and on Linux at real-time priority through RealtimeKit, for fewer dropouts under load
 - Noise-reduction strength, input/output gain and an optional level-based gate
+- Live voice effects with pitch shifting, a robot voice, tone filters, room ambience and echo
 - Processing presets (Balanced, Mechanical keyboard, Quiet room, Noisy room, Low CPU) plus your own
 - Live bypass and microphone mute
 - Global hotkeys for mute, bypass, stopping clips and every soundboard pad; they work while another app (or a game) has focus
@@ -30,8 +31,8 @@ Audio stays on your computer. Nothing is kept unless you use **Record** or speec
 - Each voice setting shown as a row with a one-line explanation and a live picture you drag to adjust
 - **Test my mic**: record 5 seconds and hear it raw and cleaned on your headphones
 - A setup checklist for first runs, and one-click preset chips
-- A sidebar with Voice, Soundboard, Record, Dictation and Settings pages, and a status panel on every page: the active output, your level, **Mute** and **Start/Stop**
-- **Always-on-top strip**: a thin bar with your starred pads, the preset and a button to open the full window. The microphone turns green while your voice goes out; click it to mute. Buttons are as wide as their names, and pads come first when space runs out. Scroll over the pads to reach any that don't fit. Drag its right edge to resize it, down to just the microphone. The strip stays visible when you open the full window; turn off **Always show the strip** under **Settings** to show it only while collapsed. The window's minimize button collapses to the strip (turn that off under **Settings**). OpenMic reopens the way you left it
+- Top navigation for **Voice**, **Soundboard**, **Record**, **Dictation** and **Settings**. Every page keeps the active output, live **MIC** and **MIX** meters, **Start/Stop** and **Mute** in view.
+- **Always-on-top strip** keeps the microphone, starred pads, preset and expand button handy when you minimize OpenMic. **Drag the six dots beside the microphone to move it.** Drag the right edge to resize it. At the smallest size, drag the microphone itself to move the strip or click it to mute. OpenMic remembers the position and width. Turn off **Always show the strip** in **Settings** to show it only while collapsed, or turn off **Minimize to the strip** to use regular minimization.
 - Automatic settings persistence
 - Optional Windows startup (straight into the notification area) and automatic processing; OpenMic waits for a saved device that connects after launch
 - One copy at a time: launching OpenMic again brings the running window back
@@ -96,13 +97,32 @@ OpenMic keeps saved microphone and monitor choices when they are missing at laun
 
 Holding **Enter** or **Space** on **Start**, **Stop**, **Mute** or **Unmute** changes the state once. Release and press again for another change. The same button keeps keyboard focus when its name changes, including while waiting for a device; focus stays visible when you resize, zoom or switch pages.
 
-When sidebar space is tight, navigation scrolls above the status panel. **Tab** and **Shift+Tab** reveal the focused page while the processing and mute buttons stay at the bottom.
+Switch pages across the top of the window. Use **Tab** or **Shift+Tab** to move between controls, then **Space** or **Enter** to select a page. At smaller sizes, the page scrolls beneath the navigation and meters.
+
+**MIC** shows the processed microphone level before soundboard clips are added. **MIX** shows the combined output. If you mute your voice while a clip plays, only the mix meter moves. The bars show peaks from −60 to 0 dBFS. A short marker helps you see sudden peaks. Hover over the status for the full output name and any warnings.
 
 Routing selectors scroll into view with **Tab** and **Shift+Tab**, and stay within the window when you zoom. Long device names are shortened in the selectors and menus; hover to see the full name. Press **Enter** to open a focused selector, **Tab** to move between devices, and **Enter** to choose. **Escape** closes the menu without changing the route.
 
 If the microphone or processed output is unplugged while processing, OpenMic shows **reconnecting…** and starts again as soon as it is back; VB-Cable stays your default microphone meanwhile. **Stop** cancels the wait. Use **Refresh** if you want to select a different device or its name has changed. OpenMic opens the headphone monitor when **Hear yourself** or **Hear soundboard** is on. If the monitor disappears, OpenMic keeps sending audio to the processed output and retries local listening separately.
 
+## Voice effects and filters
+
+Open **Voice** and choose any combination in **Voice FX**. For a subtle change, try **Natural**, **Warm** and **Room** with **Mix** at 35%. For a distinct character voice, try **Deep** with **Radio** at 100%.
+
+| Control | Choices |
+|---|---|
+| **Voice** | **Natural** keeps your pitch. **Deep** lowers it, **Helium** raises it, and **Robot** adds a metallic buzz. |
+| **Filter** | **Flat** keeps the original tone. **Warm** adds body and **Bright** emphasizes detail. **Radio** adds saturation, **Telephone** narrows the frequency range and **Muffled** softens high frequencies. |
+| **Space** | **Dry** adds no reflections. **Room** adds short reflections. **Echo** repeats your voice at quarter-second intervals with fading volume. |
+| **Mix** | Blend the processed microphone with the effects. Set 0% to hear just the cleaned mic or 100% for the full effect. |
+
+Use **Test my mic** and compare **Raw** with **Cleaned** to try different combinations locally. **Hear yourself** lets you monitor effects live on headphones. Effects run after the speech gates and before soundboard mixing. They leave soundboard clips and raw microphone recordings unchanged.
+
+**Reset FX** clears the effects and leaves noise removal, gates and gain alone. Save a combination with **+** under **Presets**. Built-in presets and older saved presets load with neutral effects. **Mute** and **Bypass** clear buffered echoes immediately.
+
 ## Adjusting
+
+On a wide window, **Voice** puts devices and presets beside **Voice processing**. Narrower windows stack them in that order. When space allows, a three-second graph compares the input and processed mic levels on the same scale. The traces show root mean square (RMS) levels, so brief peaks can appear higher on the meters.
 
 The **Voice** page lists each setting as a row, in the order your voice passes through them. Each row has its name, a short line saying what it does, a live picture of it working, and its value. On narrow windows or at larger text sizes, the picture and value move below the name and switch. Drag inside a picture to change the setting, scroll over it for fine steps, and double-click it to reset. **Tab** and **Shift+Tab** focus controls and scroll them into view; resizing keeps the focused control visible. In a focused picture, **Up** or **Right** increases the value and **Down** or **Left** decreases it by the same fine step as scrolling; **Home** and **End** select its minimum and maximum. A switch turns a setting on or off; rows that are off are dimmed.
 
@@ -110,13 +130,13 @@ The **Voice** page lists each setting as a row, in the order your voice passes t
 |---|---|---|---|
 | **Your mic** | Input gain: how loud you are going in | Up or down | 0.5 dB |
 | **Remove rumble** | Cuts low thumps and hum below a pitch | The cutoff, left or right | 1 Hz |
-| **Remove noise** | Keeps your voice and drops the room; the blue shading is what comes in, the green line the processed mic | Either way, for strength | 1% |
+| **Remove noise** | The shaded area shows the input. The line shows the processed mic. | Either way, for strength | 1% |
 | **Speech gate** | The gate opens for speech, including other speakers and TV dialogue. Green shows when speech gets through. Lower the line if quiet words get cut off, raise it if noise gets through | The line, up or down | 1% |
 | **Quiet cut-off** | The level gate: mutes anything below the dashed line | The line, up or down | 1 dB |
 | **Mic output** | Sets the processed microphone level before adding clips | Up or down | 0.5 dB |
 | **Hear yourself** | The headphone monitor, on the monitor output chosen under **Routing**; use headphones to prevent feedback | Volume, left or right | 1% |
 
-Pick a starting point from the preset chips above the rows (**Balanced**, **Mechanical keyboard**, **Quiet room**, **Noisy room**, **Low CPU**). **+** saves your current settings as a preset; right-click a saved one to delete it. Click the model name under **Remove noise** to switch between DeepFilterNet and RNNoise. **Bypass** skips noise reduction and both gates; input gain, the rumble filter, output gain and microphone mute still apply. Changing mute, bypass or the noise model clears buffered microphone audio. The speech gate can take a moment to reopen. DeepFilterNet starts when needed, with RNNoise available while it loads. OpenMic reopens at the size and place you left it.
+Pick a starting point from the preset chips (**Balanced**, **Mechanical keyboard**, **Quiet room**, **Noisy room**, **Low CPU**). **+** saves your current settings as a preset. Right-click a saved one to delete it. Click the model name under **Remove noise** to switch between DeepFilterNet and RNNoise. **Bypass** skips noise reduction, both gates and voice effects. Input gain, the rumble filter, output gain and microphone mute still apply. Changing mute, bypass or the noise model clears buffered microphone audio. The speech gate can take a moment to reopen. DeepFilterNet starts when needed, with RNNoise available while it loads. OpenMic reopens at the size and place you left it.
 
 Preset chips scroll into view with **Tab** and **Shift+Tab** and keep focus when the window resizes. Long saved names shorten to one line; hover to read the full name. Focus **+** and press **Enter** or **Space** to name and save your current settings. **Enter** saves the name; **Escape** closes the menu and keeps your draft. Focus a saved preset and press **Shift+F10** to reach **Delete preset**; **Escape** returns to that preset.
 
@@ -138,7 +158,15 @@ The pad grid uses fewer columns in narrow windows or at larger text sizes. Impor
 
 Soundboard clips can be up to 10 minutes at 48 or 96 kHz. The decoded source is also limited to 57.6 million samples per channel, so a 192 kHz clip can be up to 5 minutes. The limit applies before trimming. You can still save longer recordings as WAV files.
 
-Open the **Soundboard** page, click **Add clips**, then click a pad to play it. Click a playing pad to pause it; click again to resume from the same position. Strip pads work the same way; pad hotkeys trigger the clip from the beginning. **Stop clips** ends playback and clears paused clips. Each pad shows the clip's length and keeps its progress visible while paused. Drag a pad onto another to reorder the board; with more than nine clips, a search box filters them by name. **Tab** and **Shift+Tab** move between pad controls and scroll the focused pad into view. Click **☆ Add to strip** on a pad to put it on the strip; **★ On strip** removes it again. Click **Edit** on a pad to adjust its volume from 0% to 500% and trim it: drag the start or end on the waveform (or type them) to play only part of the clip. Right-click a pad or press **Shift+F10** for its hotkey and other controls. The keyboard menu starts at the volume slider; **Tab** moves between its controls, and **Escape** returns to the pad. Trimming doesn't change the file. Use the × on a pad to remove it from the board; the audio file stays on disk. **Clip volume** affects the whole soundboard. Turn on **Hear soundboard** to hear clips through the monitor output selected on the Voice page, independently of **Hear yourself**; the monitor volume applies to both. Turn on **Let clips overlap** to layer pads instead of each one replacing the last (up to 16 at once). Clips are mixed into the selected processed output, and route changes preserve their playheads and paused state. **Mute** silences your voice without silencing the soundboard. Recording has its own **Record** page.
+Open **Soundboard** and drop audio files onto the page or choose **Add clips**. Click the play symbol on a pad to play, pause or resume. The progress bar stays put while paused. Pads on the floating strip work the same way. A pad hotkey always starts the clip from the beginning.
+
+- **Find a clip.** Press **Ctrl+F** to search by name or hotkey. Press **↓** to focus the first match, then **Enter** or **Space** to play it. **On strip** shows starred pads. **Active** shows playing, paused and loading clips. Choose **All** to see the whole board with the current search.
+- **Organize the board.** Click a name to rename it or drag one pad onto another to reorder. Turn on **Large pads** for bigger targets. Use **☆ Add to strip** to pin a pad and **★ On strip** to unpin it. The × on a pad removes it from the board and leaves the file on disk.
+- **Edit a pad.** Choose **Edit** to pick a color, assign a hotkey, adjust the pad volume from 0% to 500% or trim the clip. Drag the waveform markers or type the start and end times. **Preview locally** plays the selection without sending it to the processed output. Trimming leaves the original file intact.
+- **Layer clips.** Turn on **Let clips overlap** to play up to 16 clips together. Use **Stop** on an individual pad to end just that clip. **Stop clips** ends all playback, clears paused clips and cancels pending playback.
+- **Listen to the mix.** **Clip volume** controls the whole board. Clips go to the processed output, and changing routes preserves progress and paused clips. **Mute** silences only the microphone. **Hear soundboard** sends clips to the monitor output selected on the Voice page independently of **Hear yourself**. Both share the monitor volume. Use the **Record** page to make new clips.
+
+**Tab** and **Shift+Tab** move between controls and scroll the focused pad into view. Right-click a pad or press **Shift+F10** for its menu. Keyboard focus starts at the volume slider. **Escape** returns to the pad.
 
 Removing a clip with the keyboard moves focus to the next visible pad, or the previous pad when the last visible one is removed. If no clips match the search, focus returns to search; removing the last clip focuses **Add your first clips**.
 
@@ -150,7 +178,7 @@ If you edit a clip's audio file outside OpenMic, the next time you start the pad
 
 Editing a pad's trim or source file leaves its current playback intact. Playing and paused pads show the duration of their loaded selection. Restarting the pad applies the latest trim and reloads any changed audio.
 
-The strip microphone responds to the processed voice before clips are added. The sidebar meter includes clips. The strip highlights playing pads in green and paused pads in amber. Long names shorten to fit; hover a pad for its full name and current action. When more pads are starred than fit, scroll over the pads with the mouse wheel or a horizontal touchpad gesture. **Tab** and **Shift+Tab** move from the microphone through the pads, preset and expand button; **Enter** or **Space** activates the focused control. Focused controls show an outline. Focusing a pad or resizing its area scrolls it into view. The microphone and expand button stay in place. Right-click a strip pad, or focus it and press **Shift+F10**, to open the Soundboard and scroll to that pad for its controls and full error details. A paused clip can resume its loaded audio even if the source file has become unavailable.
+The strip microphone responds to the processed voice before clips are added. The **MIX** meter in the main window includes clips. The strip highlights playing pads in green and paused pads in amber. Long names shorten to fit; hover a pad for its full name and current action. When more pads are starred than fit, scroll over the pads with the mouse wheel or a horizontal touchpad gesture. **Tab** and **Shift+Tab** move from the microphone through the pads, preset and expand button; **Enter** or **Space** activates the focused control. Focused controls show an outline. Focusing a pad or resizing its area scrolls it into view. The microphone and expand button stay in place. Right-click a strip pad, or focus it and press **Shift+F10**, to open the Soundboard and scroll to that pad for its controls and full error details. A paused clip can resume its loaded audio even if the source file has become unavailable.
 
 Hover details appear above or below the strip and stay within the screen without taking keyboard focus. Screen readers can read the full name, action and error without hovering.
 
@@ -192,7 +220,7 @@ Closing the window hides OpenMic to the notification area when one is available,
 
 ## Updates
 
-OpenMic checks GitHub Releases once a day. To check right away, click the version number at the top of the sidebar. When there's a newer version, the top of the window shows **vX.Y.Z available**: click **What's new** to read the release notes, then **Update** and **Restart to update**. OpenMic checks the download against the release's SHA-256 checksum and its Ed25519 signature (made by the release workflow's private key; the public key is built into OpenMic, so a tampered release is refused), replaces its executable in place (so shortcuts and **Start with Windows** keep working), and opens again as the new version. Linux x86_64 installs the signed `openmic-<tag>-linux-x86_64.tar.gz` the same way, replacing the running binary so a login entry that points at it keeps working. Nothing installs until you click, so an update never interrupts a call. Untick **Check for updates daily** on the **Settings** page to stop the daily check. If OpenMic's folder isn't writable (for example under Program Files), download the new version from the releases page instead.
+OpenMic checks GitHub Releases once a day. To check right away, click the version number in the upper-right corner. When there's a newer version, the top of the window shows **vX.Y.Z available**: click **What's new** to read the release notes, then **Update** and **Restart to update**. OpenMic checks the download against the release's SHA-256 checksum and its Ed25519 signature (made by the release workflow's private key; the public key is built into OpenMic, so a tampered release is refused), replaces its executable in place (so shortcuts and **Start with Windows** keep working), and opens again as the new version. Linux x86_64 installs the signed `openmic-<tag>-linux-x86_64.tar.gz` the same way, replacing the running binary so a login entry that points at it keeps working. Nothing installs until you click, so an update never interrupts a call. Untick **Check for updates daily** on the **Settings** page to stop the daily check. If OpenMic's folder isn't writable (for example under Program Files), download the new version from the releases page instead.
 
 Keyboard update actions run once while **Enter** or **Space** is held; release before the next action. **Update** and **Retry update** move focus to **Cancel**, then to the next update action when downloading finishes. Cancelling or blocking a restart returns focus to the version number. Installation errors focus **Dismiss**, then return to **Restart to update**. Moving focus or changing pages during a download preserves your choice.
 

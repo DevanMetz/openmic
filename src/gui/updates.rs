@@ -1,7 +1,5 @@
-//! Updates in the header: the version number checks for a new release when
-//! clicked, and the right of the title row shows what the updater is doing.
-//! When there's nothing to report it shows the tagline, so the daily
-//! background check never flickers the header.
+//! The version button in the navigation checks for a new release. Pending
+//! actions and results appear underneath it while the workspace stays usable.
 
 use std::time::{Duration, Instant};
 
@@ -95,8 +93,7 @@ impl App {
         }
     }
 
-    /// Right side of the title row, in a right-to-left layout: widgets are
-    /// added from the right edge inward.
+    /// Status and actions appear beneath the version button, right to left.
     pub(super) fn draw_update_status(&mut self, ui: &mut egui::Ui) {
         if !update::updates_supported() {
             return;
@@ -369,14 +366,7 @@ impl App {
                             .truncate(),
                         );
                     }
-                    _ => {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("Clean voice. Instant sounds. Fully local.").weak(),
-                            )
-                            .truncate(),
-                        );
-                    }
+                    _ => {}
                 }
             },
         );
@@ -2324,7 +2314,7 @@ mod tests {
     }
 
     #[test]
-    fn header_messages_fit_beside_page_titles_in_a_zoomed_window() {
+    fn header_messages_fit_between_tabs_and_transport_at_zoom() {
         use crate::gui::Page;
         use eframe::App as _;
         use egui::accesskit::Role;
@@ -2407,47 +2397,52 @@ mod tests {
                                         && link.supports_action(Action::Click)
                                 );
                             }
-                            let (heading, title) = tree
+                            let nav = crate::gui::console::nav_height(size);
+                            let selected = &tree
                                 .nodes
                                 .iter()
-                                .find(|(_, node)| {
-                                    node.role() == Role::Label
-                                        && node.value() == Some(page.title())
-                                        && node
-                                            .bounds()
-                                            .is_some_and(|rect| rect.x0 > 176.0 && rect.y1 < 42.0)
+                                .find(|(_, n)| {
+                                    n.role() == Role::Button && n.label() == Some(page.title())
                                 })
+                                .unwrap()
+                                .1;
+                            assert!(selected.bounds().unwrap().y1 <= f64::from(nav));
+                            let transport = tree
+                                .nodes
+                                .iter()
+                                .find(|(_, n)| {
+                                    n.role() == Role::Button && n.label() == Some("Start")
+                                })
+                                .unwrap()
+                                .1
+                                .bounds()
                                 .unwrap();
-                            let title = title.bounds().unwrap();
                             let mut messages = 0;
-                            for (id, node) in &tree.nodes {
-                                if id == heading
-                                    || !matches!(
-                                        node.role(),
-                                        Role::Label
-                                            | Role::Button
-                                            | Role::Link
-                                            | Role::ProgressIndicator
-                                    )
-                                {
-                                    continue;
-                                }
-                                let Some(rect) = node.bounds().filter(|rect| rect.y1 < 42.0) else {
-                                    continue;
-                                };
-                                if matches!(
-                                    node.label().or(node.value()),
-                                    Some("OpenMic" | "dev build") | Some(VERSION)
+                            for (_, node) in &tree.nodes {
+                                if !matches!(
+                                    node.role(),
+                                    Role::Label
+                                        | Role::Button
+                                        | Role::Link
+                                        | Role::ProgressIndicator
                                 ) {
                                     continue;
                                 }
+                                let Some(rect) = node
+                                    .bounds()
+                                    .filter(|r| r.y0 >= f64::from(nav) && r.y1 < transport.y0)
+                                else {
+                                    continue;
+                                };
                                 messages += 1;
                                 assert!(
-                                    rect.x0 >= title.x1 && rect.x1 <= f64::from(size.x),
-                                    "header content keeps clear of {page:?}; state={state}, zoom={zoom}, passes={passes}: {rect:?}, title={title:?}"
+                                    rect.x0 >= 0.0 && rect.x1 <= f64::from(size.x),
+                                    "update is inside the window on {page:?}, {state}: {rect:?} at {size:?}"
                                 );
                             }
-                            assert!(messages > 0);
+                            if state != 0 {
+                                assert!(messages > 0, "no update message on {page:?} {state}");
+                            }
                             assert_eq!(serde_json::to_value(&app.settings).unwrap(), original);
                             assert!(
                                 app.dirty_since.is_none()

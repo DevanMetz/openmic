@@ -457,10 +457,12 @@ impl App {
                 } else {
                     format!("Local preview · {output} · Cleaned ignores mute")
                 };
+                ui.end_row();
                 ui.weak(hint);
             }
-            if let Some((text, color)) = &self.mic_test.status {
-                ui.label(RichText::new(text).small().color(widgets::text_color(ui, *color)));
+            if let Some((text,color)) = &self.mic_test.status {
+                ui.end_row();
+                ui.label(RichText::new(text).size(12.).color(widgets::text_color(ui,*color)));
             }
         });
     }
@@ -1329,7 +1331,9 @@ mod tests {
             ..Settings::default()
         });
         app.settings.input_gain_db = 6.0;
+        app.settings.effects.voice = crate::dsp::effects::Voice::Robot;
         let p = app.test_params();
+        assert_eq!(p.effects, app.settings.effects);
         assert!(!p.mute);
         assert_eq!(p.strength, 0.4);
         assert_eq!(p.input_gain, crate::dsp::db_to_gain(6.0));

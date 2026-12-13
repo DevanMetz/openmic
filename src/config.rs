@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::default_mic::SavedDefaults;
 use crate::dictation::SpeechModel;
+use crate::dsp::effects::VoiceEffects;
 use crate::dsp::{HIGHPASS_HZ, Model, VOICE_THRESHOLD};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -32,6 +33,7 @@ pub struct Settings {
     pub highpass_hz: f32,
     pub voice_gate: bool,
     pub voice_threshold: f32,
+    pub effects: VoiceEffects,
     pub bypass: bool,
     pub mute: bool,
     pub monitor: bool,
@@ -42,6 +44,7 @@ pub struct Settings {
     pub sounds: Vec<Pad>,
     /// Let pads play over each other instead of replacing the current clip.
     pub overlap_clips: bool,
+    pub large_pads: bool,
     pub start_with_windows: bool,
     pub auto_start: bool,
     /// Closing the window hides it to the notification area; processing,
@@ -103,6 +106,7 @@ impl Default for Settings {
             highpass_hz: p.highpass_hz,
             voice_gate: p.voice_gate,
             voice_threshold: p.voice_threshold,
+            effects: p.effects,
             bypass: false,
             mute: false,
             monitor: false,
@@ -111,6 +115,7 @@ impl Default for Settings {
             sound_volume: 0.8,
             sounds: Vec::new(),
             overlap_clips: false,
+            large_pads: false,
             start_with_windows: false,
             auto_start: true,
             close_to_tray: true,
@@ -154,6 +159,19 @@ pub struct Setup {
     pub dismissed: bool,
 }
 
+/// Saved per file so the color follows a pad when it moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PadColor {
+    Sky,
+    Violet,
+    Gold,
+    Rose,
+    #[default]
+    #[serde(other)]
+    Mint,
+}
+
 /// One soundboard pad. Older settings files stored a bare path per pad.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "PadRepr")]
@@ -171,6 +189,7 @@ pub struct Pad {
     pub end: Option<f32>,
     /// Shown on the collapsed strip.
     pub starred: bool,
+    pub color: PadColor,
 }
 
 impl Pad {
@@ -183,6 +202,7 @@ impl Pad {
             start: 0.0,
             end: None,
             starred: false,
+            color: PadColor::default(),
         }
     }
 
@@ -221,6 +241,8 @@ enum PadRepr {
         end: Option<f32>,
         #[serde(default)]
         starred: bool,
+        #[serde(default)]
+        color: PadColor,
     },
 }
 
@@ -240,6 +262,7 @@ impl From<PadRepr> for Pad {
                 start,
                 end,
                 starred,
+                color,
             } => Pad {
                 path,
                 name,
@@ -248,6 +271,7 @@ impl From<PadRepr> for Pad {
                 start,
                 end,
                 starred,
+                color,
             },
         }
     }
@@ -268,6 +292,7 @@ pub struct Hotkeys {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Processing {
+    pub effects: VoiceEffects,
     pub model: Model,
     pub strength: f32,
     pub input_gain_db: f32,
@@ -283,6 +308,7 @@ pub struct Processing {
 impl Default for Processing {
     fn default() -> Self {
         Self {
+            effects: VoiceEffects::default(),
             model: Model::default(),
             strength: 1.0,
             input_gain_db: 0.0,
@@ -306,6 +332,7 @@ impl Processing {
             ("gate_threshold_db", self.gate_threshold_db),
             ("highpass_hz", self.highpass_hz),
             ("voice_threshold", self.voice_threshold),
+            ("effects.mix", self.effects.mix),
         ])
     }
 }
@@ -374,6 +401,7 @@ pub fn builtin_presets() -> &'static [Preset] {
 impl Settings {
     pub fn processing(&self) -> Processing {
         Processing {
+            effects: self.effects,
             model: self.model,
             strength: self.strength,
             input_gain_db: self.input_gain_db,
@@ -388,6 +416,7 @@ impl Settings {
     }
 
     pub fn apply_processing(&mut self, p: &Processing) {
+        self.effects = p.effects;
         self.model = p.model;
         self.strength = p.strength;
         self.input_gain_db = p.input_gain_db;
@@ -1034,6 +1063,35 @@ mod tests {
         assert_eq!(reloaded.sounds, settings.sounds);
         assert_eq!(reloaded.sounds[1].display_name(), "Drum roll");
         assert_eq!(reloaded.sounds[1].path, PathBuf::from("C:/clips/drum.wav"));
+    }
+
+    #[test]
+    fn voice_effects_round_trip_and_legacy_presets_stay_neutral() {
+        use crate::dsp::effects::{Filter, Space, Voice};
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"presets":[{"name":"Old","processing":{}}]}"#).unwrap();
+        assert!(!settings.effects.active() && !settings.presets[0].processing.effects.active());
+        let effects = VoiceEffects {
+            voice: Voice::Deep,
+            filter: Filter::Warm,
+            space: Space::Room,
+            mix: 0.65,
+        };
+        settings.effects = effects;
+        settings.presets.push(Preset {
+            name: "Studio".into(),
+            processing: settings.processing(),
+        });
+        let mut loaded: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(loaded.effects, effects);
+        let presets = loaded.presets.clone();
+        loaded.apply_processing(&presets[0].processing);
+        assert!(!loaded.effects.active());
+        loaded.apply_processing(&presets[1].processing);
+        assert_eq!(loaded.effects, effects);
+        loaded.effects.mix = f32::INFINITY;
+        assert!(loaded.validate().is_err());
     }
 
     #[test]

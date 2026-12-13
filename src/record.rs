@@ -734,9 +734,18 @@ fn take_path() -> PathBuf {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir()
-        .join("openmic-takes")
-        .join(format!("take-{}-{stamp}.wav", std::process::id()))
+    take_path_at(stamp)
+}
+
+fn take_path_at(stamp: u128) -> PathBuf {
+    // Two capture threads can observe the same clock tick. Each take owns
+    // its file until saved or dropped, so their cleanup paths must differ.
+    static NEXT_TAKE: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_TAKE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join("openmic-takes").join(format!(
+        "take-{}-{stamp}-{sequence}.wav",
+        std::process::id()
+    ))
 }
 
 /// Move `from` to `to` (replacing it), copying when they're on different drives.
@@ -916,6 +925,11 @@ pub fn safe_stem(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takes_created_in_the_same_clock_tick_have_distinct_paths() {
+        assert_ne!(take_path_at(123), take_path_at(123));
+    }
 
     fn written_take(samples: &[f32]) -> Take {
         Recorder::from_samples_for_test(samples)
