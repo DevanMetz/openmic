@@ -34,11 +34,14 @@ pub struct Settings {
     pub voice_gate: bool,
     pub voice_threshold: f32,
     pub effects: VoiceEffects,
+    pub ai_model: Option<PathBuf>,
+    pub ai_pitch: i32,
     pub bypass: bool,
     pub mute: bool,
     pub monitor: bool,
     pub monitor_volume: f32,
     pub monitor_clips: bool,
+    pub clip_monitor_volume: f32,
     pub sound_volume: f32,
     /// Soundboard pads, in board order.
     pub sounds: Vec<Pad>,
@@ -107,11 +110,14 @@ impl Default for Settings {
             voice_gate: p.voice_gate,
             voice_threshold: p.voice_threshold,
             effects: p.effects,
+            ai_model: None,
+            ai_pitch: 0,
             bypass: false,
             mute: false,
             monitor: false,
             monitor_volume: 1.0,
             monitor_clips: false,
+            clip_monitor_volume: 1.0,
             sound_volume: 0.8,
             sounds: Vec::new(),
             overlap_clips: false,
@@ -437,6 +443,7 @@ impl Settings {
         self.processing().validate()?;
         validate_finite(&[
             ("monitor_volume", self.monitor_volume),
+            ("clip_monitor_volume", self.clip_monitor_volume),
             ("sound_volume", self.sound_volume),
         ])?;
         for pad in &self.sounds {

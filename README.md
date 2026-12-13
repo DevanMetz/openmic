@@ -148,6 +148,30 @@ If OpenMic cannot read its settings file at startup, it shows a recovery screen 
 
 Holding **Enter** or **Space** on **Retry loading** retries once. Release and press again after repairing the file. A failed keyboard retry keeps **Retry loading** visible; a successful one moves focus to **Start** or **Stop**. Moving focus, pressing **Escape**, or retrying with the mouse preserves your choice, and you can scroll to read long errors.
 
+## AI Voice (experimental)
+
+OpenMic converts speech locally with MeanVC2 or RVC through ONNX Runtime. The built-in mode needs no server, browser, transcript or cloud API key. Model files and runtime libraries are separate from the executable.
+
+1. Select headphones under **Monitor output**. Scroll to **Voice → AI Voice**, select a **Voice model**, enable **Use AI voice** and start processing.
+2. Check **Listen on headphones** to hear the mic sent to your calling app. This is the same control as **Hear yourself**. **Pass-through** immediately sends your regular processed voice to both destinations and keeps the selected model loaded. Uncheck it to resume conversion.
+3. Change models directly in the list. The mic stays silent during loading and on conversion errors, unless pass-through is selected. For RVC, **Pitch** shifts the converted voice by up to one octave. OpenMic remembers the chosen model and pitch. AI Voice starts off each time you launch OpenMic.
+4. Choose a US English voice (Heart, Bella, Kore, Nova, Sarah or Sky) or UK English voice (Alice, Emma or Isabella). **Preview voice** plays a converted phrase locally without sending it to the virtual mic. This mode runs MeanVC2 on CPU and buffers additional context for clarity. Allow about half a second. RVC uses 80 ms blocks with 40 ms of future context and offers **GPU acceleration** on Windows. The displayed time is compute time per block. Buffering, device and chat software delays are additional.
+
+Mute silences both voice modes and invalidates queued conversions. **Bypass** skips regular cleanup and effects while leaving AI Voice active. Soundboard clips are mixed after conversion. Raw recordings, dictation and **Test my mic** use their own audio paths.
+
+### Local voice files
+
+The Windows library is in `%LOCALAPPDATA%\OpenMic\Voice`. Use trusted runtime files and voices you have permission to use. Model packs retain their own terms of use.
+
+- `runtime\` contains ONNX Runtime 1.22 with DirectML, including `onnxruntime.dll`, `DirectML.dll` and `onnxruntime_providers_shared.dll`. On Linux the equivalent location is `$XDG_DATA_HOME/OpenMic/Voice/runtime/libonnxruntime.so` (usually under `~/.local/share`).
+- For the English voices, place the four files `content_160ms.onnx`, `dit_120ms.onnx`, `speaker.onnx` and `vocoder.onnx` from [Moonbox’s MeanVC2 export](https://huggingface.co/moonbox-dev/MeanVC2-ONNX/tree/efb0d9bcca3c96511e7a120d2f0f10d73d479610/int8) in the `MeanVC2` subfolder. Keep the model repository’s NOTICE and license files. The engine is ASLP-lab MeanVC2 with a WavLM speaker encoder. Save [Kokoro's synthetic Heart reference](https://huggingface.co/hexgrad/Kokoro-82M/blob/f3ff3571791e39611d31c381e3a41a3af07b4987/samples/af_heart_1.wav) there as `af_heart.wav`. Additional synthetic Kokoro references go beside it as af_bella.wav, af_kore.wav, af_nova.wav, af_sarah.wav, af_sky.wav, bf_alice.wav, bf_emma.wav and bf_isabella.wav. Place the corresponding converted sample WAV files with matching names in the previews subfolder. Each installed reference works independently. Use `python scripts/optimize_meanvc.py <MeanVC2-folder>` with numpy and onnx installed to expand the constant weights for faster processing. This creates two local `.static.onnx` files. No Python process is needed while using OpenMic.
+- For RVC the library root contains `contentvec-f.onnx` (layer 12) and CREPE `tiny.onnx`.
+- Each folder in `models\` holds one 40 kHz, pitch-conditioned RVC ONNX file and its `params.json` metadata (`voice_changer_type` RVC, `embedder` hubert_base_l12, `is_f0` true, `sample_rate` 40000 and `model_file` set to the filename). OpenMic uses speaker 0. Turn off AI Voice and use **Voice library and external engine → Rescan models** after adding packs.
+
+### Optional external engine
+
+For Beatrice V2 or an existing [VCClient](https://huggingface.co/wok000/vcclient000/tree/main) setup, turn off AI Voice and choose **Use external VCClient for Beatrice or RVC**. Start a trusted server on 127.0.0.1, match its HTTP port in OpenMic, and select a voice in VCClient. Use Client mode, 48 kHz input and output, pass-through off and capture stopped. Enable AI Voice and click **Reconnect** after external model changes. This mode sends mic audio to the local server and uses its response.
+
 ## Soundboard
 
 Drop one or more audio files onto the main window from any page to add them to the soundboard. OpenMic shows the new pads, skips files already on the board, and reports any files it could not read.
@@ -163,8 +187,9 @@ Open **Soundboard** and drop audio files onto the page or choose **Add clips**. 
 - **Find a clip.** Press **Ctrl+F** to search by name or hotkey. Press **↓** to focus the first match, then **Enter** or **Space** to play it. **On strip** shows starred pads. **Active** shows playing, paused and loading clips. Choose **All** to see the whole board with the current search.
 - **Organize the board.** Click a name to rename it or drag one pad onto another to reorder. Turn on **Large pads** for bigger targets. Use **☆ Add to strip** to pin a pad and **★ On strip** to unpin it. The × on a pad removes it from the board and leaves the file on disk.
 - **Edit a pad.** Choose **Edit** to pick a color, assign a hotkey, adjust the pad volume from 0% to 500% or trim the clip. Drag the waveform markers or type the start and end times. **Preview locally** plays the selection without sending it to the processed output. Trimming leaves the original file intact.
+- **Export a sound.** Choose **Edit → Export Sound…** or right-click the pad and choose **Export Sound…**. Save the selected trim as a 48 kHz mono 16-bit WAV at its original level, independent of pad, board and monitor volume. Choose a different filename from the source.
 - **Layer clips.** Turn on **Let clips overlap** to play up to 16 clips together. Use **Stop** on an individual pad to end just that clip. **Stop clips** ends all playback, clears paused clips and cancels pending playback.
-- **Listen to the mix.** **Clip volume** controls the whole board. Clips go to the processed output, and changing routes preserves progress and paused clips. **Mute** silences only the microphone. **Hear soundboard** sends clips to the monitor output selected on the Voice page independently of **Hear yourself**. Both share the monitor volume. Use the **Record** page to make new clips.
+- **Listen to the mix.** **Clip volume** controls the whole board. Clips go to the processed output, and changing routes preserves progress and paused clips. **Mute** silences only the microphone. **Hear soundboard** sends clips to the monitor output selected on the Voice page independently of **Hear yourself**. Use the slider beside **Hear soundboard** to lower clips in your headphones without changing the transmitted level or your monitored voice. At 100% it preserves the original mix. Monitor volume still applies to both. Use the **Record** page to make new clips.
 
 **Tab** and **Shift+Tab** move between controls and scroll the focused pad into view. Right-click a pad or press **Shift+F10** for its menu. Keyboard focus starts at the volume slider. **Escape** returns to the pad.
 

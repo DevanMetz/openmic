@@ -1745,9 +1745,68 @@ impl App {
                 clock_seconds(length)
             ));
         });
+        if ui
+            .add_enabled_ui(self.export.is_none() && end.min(length) > start, |ui| {
+                menu_control(ui, "export", egui::Button::new("Export Sound…"))
+            })
+            .inner
+            .on_hover_text("Save the trimmed selection as WAV at original volume")
+            .clicked()
+        {
+            self.export_pad(index, ui.ctx());
+            ui.close();
+        }
         if let Some(Err(error)) = &self.trim_preview {
             ui.colored_label(widgets::text_color(ui, RED), format!("Preview: {error}"));
         }
+    }
+
+    fn export_pad(&mut self, index: usize, ctx: &egui::Context) {
+        let pad = &self.settings.sounds[index];
+        let Some(cached) = self.clip_cache.get(&pad.path) else {
+            return;
+        };
+        let clip =
+            crate::dsp::Clip::new(0, Arc::clone(&cached.samples), 1.).with_trim(pad.start, pad.end);
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("WAV audio", &["wav"])
+            .set_file_name(format!(
+                "{}-export.wav",
+                record::safe_stem(&pad.display_name())
+            ))
+            .save_file()
+        else {
+            return;
+        };
+        let source = pad.path.clone();
+        let ctx = ctx.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        match std::thread::Builder::new()
+            .name("export-pad".into())
+            .spawn(move || {
+                let result = record::export_pad(&path, &source, &clip)
+                    .map(|_| format!("Exported {}", path.display()))
+                    .map_err(|e| format!("Export failed: {e:#}"));
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            }) {
+            Ok(_) => {
+                self.export = Some(rx);
+                self.sound_status = ("Exporting WAV…".into(), CYAN);
+            }
+            Err(e) => self.sound_status = (e.to_string(), RED),
+        }
+    }
+
+    pub(super) fn poll_export(&mut self) {
+        let Some(rx) = &self.export else { return };
+        self.sound_status = match rx.try_recv() {
+            Ok(Ok(s)) => (s, GREEN),
+            Ok(Err(e)) => (e, RED),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => ("Export interrupted".into(), RED),
+        };
+        self.export = None;
     }
 
     /// Record a clip from the microphone or computer audio.
@@ -1976,9 +2035,9 @@ impl App {
                             })
                             .inner;
                         ui.add_space(4.0);
-                        let (volume,hear_clips,overlap) = ui
+                        let (volume,hear_clips,local_volume,overlap) = ui
                             .horizontal_wrapped(|ui| {
-                                ui.spacing_mut().slider_width = (ui.available_width()*0.38).clamp(100.,340.);
+                                ui.spacing_mut().slider_width = (ui.available_width()*0.21).clamp(90.,240.);
                                 let label = ui.label("Clip volume");
                                 let original = self.settings.sound_volume;
                                 let response = volume_slider(ui, &mut self.settings.sound_volume)
@@ -1986,14 +2045,20 @@ impl App {
                                 if self.settings.sound_volume != original {
                                     self.apply_live();
                                 }
-                                ui.weak("Clips only");
-                                if ui.max_rect().width()<740. {ui.end_row();} else {ui.add_space(24.);}
+                                if ui.max_rect().width()<700. {ui.end_row();} else {ui.add_space(16.);}
                                 let hear_clips = ui
                                     .checkbox(&mut self.settings.monitor_clips, "Hear soundboard")
                                     .on_hover_text("Play clips through the monitor output selected on the Voice page. Monitor volume also applies.");
                                 if hear_clips.changed() {
                                     self.apply_live();
                                     self.sync_monitor();
+                                }
+                                let before=self.settings.clip_monitor_volume;
+                                let local_volume=volume_slider(ui,&mut self.settings.clip_monitor_volume)
+                                    .labelled_by(hear_clips.id)
+                                    .on_hover_text("Only changes how loud soundboard clips are in your headphones. Others hear the same volume.");
+                                if before!=self.settings.clip_monitor_volume {
+                                    self.apply_live();
                                 }
                                 ui.add_space(8.0);
                                 let overlap = ui
@@ -2004,10 +2069,10 @@ impl App {
                                 if overlap.changed() {
                                     self.touch();
                                 }
-                                (response,hear_clips, overlap)
+                                (response,hear_clips,local_volume,overlap)
                             })
                             .inner;
-                        for response in [&stop, &volume, &hear_clips, &overlap] {
+                        for response in [&stop, &volume, &hear_clips, &local_volume, &overlap] {
                             if reflowed
                                 && response.has_focus()
                                 && ui.input(|input| {
@@ -7239,6 +7304,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn headphone_slider_changes_only_the_local_clip_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::stopped(crate::config::Settings {
+            sounds: vec![Pad::new(wav(dir.path(), "clip.wav", 0.1))],
+            sound_volume: 0.75,
+            monitor_volume: 0.5,
+            clip_monitor_volume: 0.875,
+            monitor_clips: true,
+            ..Default::default()
+        });
+        app.page = super::super::Page::Soundboard;
+        app.engine = Some(crate::engine::Engine::for_test());
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        for _ in 0..3 {
+            board_frame(&mut app, &ctx, vec![]);
+        }
+        let output = board_frame(&mut app, &ctx, vec![]);
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == egui::accesskit::Role::Slider && node.numeric_value() == Some(0.875)
+            })
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        let pos = egui::pos2(
+            (bounds.x0 * 0.75 + bounds.x1 * 0.25) as f32,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32,
+        );
+        for pressed in [true, false] {
+            board_frame(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(app.params().clip_monitor_gain < 0.4);
+        assert_eq!(app.params().monitor_gain, 0.5);
+        assert_eq!(app.params().sound_gain, 0.75);
+        assert!(app.settings.monitor_clips && app.dirty_since.is_some());
+        let old: crate::config::Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.clip_monitor_volume, 1.);
     }
 
     #[test]

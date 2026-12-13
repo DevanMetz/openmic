@@ -32,6 +32,7 @@ pub struct Params {
     pub output_gain: f32,
     pub monitor_gain: f32,
     pub sound_gain: f32,
+    pub clip_monitor_gain: f32,
     pub gate_enabled: bool,
     pub gate_threshold_db: f32,
     pub highpass: bool,
@@ -54,6 +55,7 @@ impl Default for Params {
             output_gain: 1.0,
             monitor_gain: 1.0,
             sound_gain: 1.0,
+            clip_monitor_gain: 1.0,
             gate_enabled: false,
             gate_threshold_db: -50.0,
             highpass: true,
@@ -403,7 +405,7 @@ impl Mixer {
     /// Mix the playing clips into `frame` in place, advancing/completing playback.
     #[cfg(test)]
     pub fn mix(&mut self, frame: &mut [f32], gain: f32) {
-        self.mix_with_monitor(frame, None, gain);
+        self.mix_with_monitor(frame, None, gain, 1.0);
     }
 
     /// Advance clips once while optionally adding them to a separate monitor mix.
@@ -412,6 +414,7 @@ impl Mixer {
         frame: &mut [f32],
         mut monitor: Option<&mut [f32]>,
         gain: f32,
+        clip_monitor_gain: f32,
     ) {
         if self.voices.is_empty() {
             return;
@@ -424,8 +427,9 @@ impl Mixer {
                 *s += src * g;
             }
             if let Some(monitor) = monitor.as_deref_mut() {
+                let local_gain = g * clip_monitor_gain;
                 for (s, src) in monitor.iter_mut().zip(samples) {
-                    *s += src * g;
+                    *s += src * local_gain;
                 }
             }
             clip.pos = end;
@@ -599,17 +603,31 @@ mod tests {
     }
 
     #[test]
+    fn local_clip_changes_preserve_transmission_and_monitored_voice() {
+        let mut mixer = Mixer::default();
+        mixer.play(clip(1, vec![0.5; 6]), false);
+        for (level, expected) in [(1., 0.375), (0.25, 0.1875), (0., 0.125)] {
+            let mut output = [0.125; 2];
+            let mut headphones = output;
+            mixer.mix_with_monitor(&mut output, Some(&mut headphones), 0.5, level);
+            assert_eq!(output, [0.375; 2]);
+            assert_eq!(headphones, [expected; 2]);
+        }
+        assert!(mixer.playing_keys().is_empty());
+    }
+
+    #[test]
     fn clips_monitor_independently_without_advancing_twice() {
         let mut mixer = Mixer::default();
         mixer.play(clip(1, vec![0.4; 4]), false);
         let mut output = [0.2; 2];
         let mut monitor = [0.0; 2];
-        mixer.mix_with_monitor(&mut output, Some(&mut monitor), 0.5);
+        mixer.mix_with_monitor(&mut output, Some(&mut monitor), 0.5, 1.0);
         assert_eq!(output, [0.4; 2]);
         assert_eq!(monitor, [0.2; 2]);
         let mut output = [0.2; 2];
         let mut voice_monitor = [0.2; 2];
-        mixer.mix_with_monitor(&mut output, Some(&mut voice_monitor), 0.5);
+        mixer.mix_with_monitor(&mut output, Some(&mut voice_monitor), 0.5, 1.0);
         assert_eq!(output, [0.4; 2]);
         assert_eq!(voice_monitor, [0.4; 2]);
         assert!(mixer.playing_keys().is_empty());

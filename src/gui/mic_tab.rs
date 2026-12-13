@@ -80,6 +80,227 @@ impl App {
         ui.add_space(8.);
         let devices = (ui.available_width() * 0.331).clamp(323., 400.);
         widgets::workspace(ui, self, devices, Self::draw_devices, Self::draw_voice_rows);
+        self.draw_ai_voice(ui);
+    }
+
+    fn selected_voice(&self) -> Option<&crate::rvc::Model> {
+        self.ai_models
+            .iter()
+            .find(|m| Some(&m.path) == self.settings.ai_model.as_ref())
+            .or_else(|| self.ai_models.first())
+    }
+
+    pub(super) fn voice_selection(&self) -> Option<crate::ai_voice::Selection> {
+        use crate::ai_voice::Selection;
+        if !self.ai_enabled {
+            return None;
+        }
+        if self.ai_server {
+            return Some(Selection::Server(self.ai_port));
+        }
+        self.selected_voice().map(|m| {
+            Selection::Local(
+                m.clone(),
+                self.ai_gpu,
+                self.settings.ai_pitch.clamp(-12, 12),
+                self.ai_pass,
+            )
+        })
+    }
+
+    fn play_voice_preview(&self) -> anyhow::Result<crate::playback::Player> {
+        let model = self
+            .selected_voice()
+            .filter(|m| m.natural)
+            .ok_or_else(|| anyhow::anyhow!("Choose an English voice"))?;
+        let path = model
+            .path
+            .with_file_name("previews")
+            .join(model.path.file_name().unwrap());
+        anyhow::ensure!(path.is_file(), "No preview installed for this voice");
+        let audio = crate::decode::load_clip_cancellable(&path, &false.into())?;
+        let clip = crate::dsp::Clip::new(
+            0,
+            std::sync::Arc::new(audio),
+            self.settings.monitor_volume.clamp(0., 1.),
+        );
+        crate::playback::Player::play(&self.preview_output(), &self.settings.output, clip)
+    }
+
+    fn draw_ai_voice(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.);
+        widgets::card(
+            ui,
+            "AI VOICE",
+            VIOLET,
+            |_| {},
+            |ui| {
+                let mut restart = false;
+                let mut update = false;
+                let mut monitor_changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    let available = self.ai_server || !self.ai_models.is_empty();
+                    restart |= ui
+                        .add_enabled(
+                            available,
+                            egui::Checkbox::new(&mut self.ai_enabled, "Use AI voice"),
+                        )
+                        .changed();
+                    if !self.ai_server {
+                        let label = self.selected_voice().map_or("No models", |m| &m.label);
+                        let caption = ui.label("Voice model");
+                        ComboBox::from_id_salt("rvc-model")
+                            .width(190.)
+                            .truncate()
+                            .selected_text(label)
+                            .show_ui(ui, |ui| {
+                                for m in &self.ai_models {
+                                    let selected = self.selected_voice() == Some(m);
+                                    if ui.selectable_label(selected, &m.label).clicked() {
+                                        if !selected {
+                                            self.settings.ai_model = Some(m.path.clone());
+                                            restart = true;
+                                        }
+                                        ui.close();
+                                    }
+                                }
+                            })
+                            .response
+                            .labelled_by(caption.id);
+                        if self.selected_voice().is_some_and(|m| m.natural) {
+                            let playing = matches!(self.voice_preview, Some(Ok(_)));
+                            let label = if playing {
+                                "Stop sample"
+                            } else {
+                                "Preview voice"
+                            };
+                            if ui
+                                .button(label)
+                                .on_hover_text("Listen on the monitor output only.")
+                                .clicked()
+                            {
+                                self.voice_preview = if playing {
+                                    None
+                                } else {
+                                    Some(self.play_voice_preview().map_err(|e| format!("{e:#}")))
+                                };
+                            }
+                        }
+                        let pass = egui::Checkbox::new(&mut self.ai_pass, "Pass-through");
+                        update |= ui
+                            .add_enabled(self.ai_enabled, pass)
+                            .on_hover_text(
+                                "Send your regular processed voice while keeping the model loaded.",
+                            )
+                            .changed();
+                    }
+                    monitor_changed = ui
+                        .checkbox(&mut self.settings.monitor, "Listen on headphones")
+                        .on_hover_text(
+                            "Same as Hear yourself. Select headphones under Monitor output.",
+                        )
+                        .changed();
+                });
+                if !self.ai_server {
+                    ui.horizontal_wrapped(|ui| {
+                        if self.selected_voice().is_some_and(|m| m.natural) {
+                            ui.label("High quality · English · local CPU");
+                            ui.weak("Allow about half a second for speech to reach the mic.");
+                        } else {
+                            update |= ui
+                                .add(
+                                    egui::Slider::new(&mut self.settings.ai_pitch, -12..=12)
+                                        .text("Pitch (semitones)"),
+                                )
+                                .changed();
+                            if ui.small_button("Reset pitch").clicked() {
+                                self.settings.ai_pitch = 0;
+                                update = true;
+                            }
+                            #[cfg(windows)]
+                            {
+                                restart |=
+                                    ui.checkbox(&mut self.ai_gpu, "GPU acceleration").changed();
+                            }
+                        }
+                        if self.ai_enabled && ui.small_button("Reload model").clicked() {
+                            restart = true;
+                        }
+                    });
+                }
+                if self.ai_enabled {
+                    if self.ai_pass && !self.ai_server {
+                        ui.colored_label(
+                            widgets::text_color(ui, AMBER),
+                            "Pass-through · conversion paused",
+                        );
+                    }
+                    if self.settings.mute {
+                        ui.label("Mic muted");
+                    } else if let Some(status) = self.engine.as_ref().and_then(Engine::voice_status)
+                    {
+                        ui.label(status);
+                    } else {
+                        ui.label("Start processing to hear your voice.");
+                    }
+                } else if !self.ai_server && self.ai_models.is_empty() {
+                    ui.label("No compatible voices found. Add an RVC model pack and rescan.");
+                }
+                ui.collapsing("Voice library and external engine", |ui| {
+                    if !self.ai_server {
+                        let folder = crate::rvc::root();
+                        ui.label(format!(
+                            "{} local voices · {}",
+                            self.ai_models.len(),
+                            folder.display()
+                        ));
+                        if ui
+                            .add_enabled(!self.ai_enabled, egui::Button::new("Rescan models"))
+                            .clicked()
+                        {
+                            self.ai_models = crate::rvc::models();
+                        }
+                    }
+                    ui.add_enabled_ui(!self.ai_enabled, |ui| {
+                        ui.checkbox(
+                            &mut self.ai_server,
+                            "Use external VCClient for Beatrice or RVC",
+                        );
+                        if self.ai_server {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Local HTTP port");
+                                ui.add(egui::DragValue::new(&mut self.ai_port).range(1..=65535));
+                            });
+                        }
+                    });
+                    if self.ai_server {
+                        ui.label("In VCClient select a voice and Client mode at 48 kHz.");
+                        ui.label("Disable its pass-through and leave its microphone stopped.");
+                        restart |= self.ai_enabled && ui.button("Reconnect").clicked();
+                    }
+                });
+                if restart || self.ai_server {
+                    self.voice_preview = None;
+                }
+                if let Some(Err(message)) = &self.voice_preview {
+                    ui.colored_label(widgets::text_color(ui, AMBER), message);
+                }
+                if monitor_changed {
+                    self.apply_live();
+                    self.sync_monitor();
+                }
+                if restart || update {
+                    self.touch();
+                }
+                if let Some(engine) = &self.engine {
+                    if restart {
+                        engine.set_voice(self.voice_selection());
+                    } else if update {
+                        engine.update_voice(self.ai_pass, self.settings.ai_pitch);
+                    }
+                }
+            },
+        );
     }
 
     fn draw_devices(&mut self, ui: &mut egui::Ui) {
@@ -950,6 +1171,30 @@ mod tests {
     }
 
     #[test]
+    fn native_selection_follows_the_saved_model_and_resets_to_off() {
+        let mut app = routing_app(false);
+        app.ai_models = ["One", "Two"]
+            .map(|name| crate::rvc::Model {
+                natural: false,
+                label: name.into(),
+                path: name.into(),
+            })
+            .to_vec();
+        app.settings.ai_model = Some("Two".into());
+        app.settings.ai_pitch = 5;
+        assert!(app.voice_selection().is_none());
+        app.ai_enabled = true;
+        app.ai_pass = true;
+        let Some(crate::ai_voice::Selection::Local(model, _, 5, true)) = app.voice_selection()
+        else {
+            panic!("expected native model")
+        };
+        assert_eq!(model.label, "Two");
+        app.ai_models.clear();
+        assert!(app.voice_selection().is_none());
+    }
+
+    #[test]
     fn routing_and_effect_selectors_fit_and_have_named_purposes_at_zoom() {
         use egui::accesskit::Role;
         for dark in [true, false] {
@@ -979,7 +1224,7 @@ mod tests {
                                 .iter()
                                 .filter(|(_, node)| node.role() == Role::ComboBox)
                                 .count(),
-                            6
+                            7
                         );
                         for (purpose, value) in [
                             ("Microphone", app.settings.microphone.as_str()),
@@ -988,6 +1233,7 @@ mod tests {
                             ("Voice", "Natural"),
                             ("Filter", "Flat"),
                             ("Space", "Dry"),
+                            ("Voice model", "No models"),
                         ] {
                             let (_, node) = tree
                                 .nodes

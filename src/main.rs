@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window in release
 
+mod ai_voice;
 mod config;
 mod decode;
 mod default_mic;
@@ -15,6 +16,7 @@ mod hotkeys;
 mod icon;
 mod instance;
 mod logfile;
+mod meanvc;
 #[cfg(any(target_os = "linux", test))]
 mod monitors;
 mod playback;
@@ -23,6 +25,7 @@ mod portal_shortcuts;
 mod record;
 mod resample;
 mod rt;
+mod rvc;
 #[cfg(target_os = "linux")]
 mod system_theme;
 mod tray;

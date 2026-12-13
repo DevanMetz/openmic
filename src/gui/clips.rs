@@ -6769,7 +6769,7 @@ mod tests {
             }
             expected.extend(["Show on the strip", "Start", "End", "Reset"]);
             if !long {
-                expected.push("Preview locally");
+                expected.extend(["Preview locally", "Export Sound…"]);
             }
             expected.push("Remove from soundboard");
             assert_eq!(visited, expected);

@@ -90,6 +90,7 @@ impl App {
             monitor_clips: false,
             monitor_gain: 1.0,
             sound_gain: 1.0,
+            clip_monitor_gain: 1.0,
             ..self.params()
         }
     }

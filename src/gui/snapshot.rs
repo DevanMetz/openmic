@@ -276,7 +276,8 @@ fn native_helper_text_and_links_remain_readable_when_the_system_theme_changes() 
                     super::Page::Soundboard => &[
                         "Drop audio files to add clips. Click a pad to play, pause or resume.",
                         "On strip",
-                        "Clips only",
+                        "Clip volume",
+                        "Hear soundboard",
                         "WAV",
                     ],
                     super::Page::Record => &[

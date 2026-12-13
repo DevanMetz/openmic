@@ -56,6 +56,7 @@ pub struct ScopeFrame {
 /// Live meters and voice probability for the GUI (f32 bit patterns).
 #[derive(Default)]
 pub struct Stats {
+    voice: arc_swap::ArcSwapOption<crate::ai_voice::Route>,
     mic_peak: AtomicU32,
     out_peak: AtomicU32,
     prob: AtomicU32,
@@ -635,7 +636,13 @@ impl Engine {
     /// Devices are opened at their default format/rate (WASAPI rejects
     /// arbitrary formats) and the DSP core runs at 48 kHz mono, with
     /// streaming rate conversion on both sides.
-    pub fn start(mic: &str, out: &str, monitor: Option<&str>, params: Params) -> Result<Self> {
+    pub fn start(
+        mic: &str,
+        out: &str,
+        monitor: Option<&str>,
+        params: Params,
+        voice: Option<crate::ai_voice::Selection>,
+    ) -> Result<Self> {
         let host = cpal::default_host();
         let reports = Arc::new(Reports::default());
 
@@ -668,6 +675,9 @@ impl Engine {
         let monitor_output = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::default());
+        stats
+            .voice
+            .store(voice.map(|source| crate::ai_voice::Route::start(source, params.mute)));
         let mixer = Arc::new(Mutex::new(Mixer::default()));
         let params = Arc::new(ArcSwap::from_pointee(params));
 
@@ -736,7 +746,34 @@ impl Engine {
         Ok(engine)
     }
 
+    pub fn set_voice(&self, source: Option<crate::ai_voice::Selection>) {
+        self.stats
+            .voice
+            .store(source.map(|s| crate::ai_voice::Route::start(s, self.params.load().mute)));
+    }
+
+    pub fn update_voice(&self, pass: bool, pitch: i32) {
+        if let Some(crate::ai_voice::Route::Native(stream)) = self.stats.voice.load().as_deref() {
+            stream.update(pass, pitch);
+        }
+    }
+    pub fn voice_status(&self) -> Option<String> {
+        self.stats.voice.load().as_ref().map(|v| v.status())
+    }
+
     pub fn set_params(&self, p: Params) {
+        if p.mute != self.params.load().mute
+            && let Some(v) = self.stats.voice.load_full()
+        {
+            use crate::ai_voice::Route;
+            match v.as_ref() {
+                Route::Native(stream) => stream.invalidate(),
+                Route::Server(server) => self.stats.voice.store(Some(Route::start(
+                    crate::ai_voice::Selection::Server(server.port),
+                    p.mute,
+                ))),
+            }
+        }
         self.params.store(Arc::new(p));
     }
 
@@ -967,6 +1004,9 @@ fn process_loop(
 
         let p = **params.load();
         let (mut z, prob) = cleaner.process(&x, &p);
+        if let Some(v) = stats.voice.load().as_ref() {
+            v.process(&mut z, p.mute);
+        }
         let (voice_gate, level_gate) = cleaner.gate_gains(&p);
         let frame = ScopeFrame {
             input_db: rms_db(x.iter().map(|s| (s * p.input_gain).clamp(-1.0, 1.0))),
@@ -988,6 +1028,7 @@ fn process_loop(
             &mut z,
             p.monitor_clips.then_some(&mut monitor_mix),
             p.sound_gain,
+            p.clip_monitor_gain,
         );
         set_f32(&stats.prob, prob);
         stats

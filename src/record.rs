@@ -630,6 +630,30 @@ struct WavWriter {
     data_bytes: u64,
 }
 
+/// Render the pad selection at source level, without mixer or monitor gain.
+pub fn export_pad(path: &Path, source: &Path, clip: &crate::dsp::Clip) -> Result<()> {
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+    {
+        bail!("Choose a .wav filename");
+    }
+    if path.exists() && path.canonicalize()? == source.canonicalize()? {
+        bail!("Choose a different name to keep the original sound");
+    }
+    if clip.samples().is_empty() {
+        bail!("Nothing selected to export");
+    }
+    let tmp = tempfile::NamedTempFile::new_in(path.parent().context("missing folder")?)?;
+    let mut wav = WavWriter::create(tmp.path(), crate::dsp::SR, 1)?;
+    if wav.write(clip.samples())? != clip.samples().len() {
+        bail!("Selection too long");
+    }
+    wav.finish()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
 impl WavWriter {
     fn create(path: &Path, sample_rate: u32, channels: u16) -> Result<Self> {
         if channels == 0 || sample_rate == 0 {
@@ -924,6 +948,24 @@ pub fn safe_stem(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn export_selection_preserves_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.wav");
+        std::fs::write(&source, b"original").unwrap();
+        let out = dir.path().join("selection.wav");
+        let mut audio = vec![0.0; 4800];
+        audio[1200..2400].fill(0.5);
+        let clip =
+            crate::dsp::Clip::new(0, std::sync::Arc::new(audio), 0.2).with_trim(0.025, Some(0.05));
+        assert!(super::export_pad(&source, &source, &clip).is_err());
+        super::export_pad(&out, &source, &clip).unwrap();
+        let samples = crate::decode::load_clip(&out).unwrap();
+        assert_eq!(samples.len(), 1200);
+        assert!(samples.iter().all(|x| (x - 0.5).abs() < 0.001));
+        assert_eq!(std::fs::read(source).unwrap(), b"original");
+    }
+
     use super::*;
 
     #[test]

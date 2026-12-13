@@ -191,8 +191,16 @@ pub struct App {
     monitor_inputs: Vec<String>,
     outputs: Vec<String>,
     page: Page,
+    ai_models: Vec<crate::rvc::Model>,
+    ai_pass: bool,
+    ai_server: bool,
+    ai_gpu: bool,
+    ai_port: u16,
+    ai_enabled: bool,
+    voice_preview: Option<Result<crate::playback::Player, String>>,
     engine: Option<Engine>,
     status: Status,
+    export: Option<crossbeam_channel::Receiver<Result<String, String>>>,
     sound_status: Status,
     /// Keys of the clips playing as of this frame.
     playing: Vec<u64>,
@@ -320,6 +328,7 @@ impl App {
     ) -> Self {
         widgets::configure_text_styles(ctx);
         let mut app = Self::stopped(settings);
+        app.ai_models = crate::rvc::models();
         #[cfg(target_os = "linux")]
         {
             app.system_theme = Some(crate::system_theme::start(ctx));
@@ -390,8 +399,16 @@ impl App {
             monitor_inputs: Vec::new(),
             outputs: Vec::new(),
             page: Page::Voice,
+            ai_models: Vec::new(),
+            ai_pass: false,
+            ai_server: false,
+            ai_gpu: cfg!(windows),
+            ai_port: 18888,
+            ai_enabled: false,
+            voice_preview: None,
             engine: None,
             status: ("Stopped".into(), MUTED),
+            export: None,
             sound_status: ("Ready".into(), Color32::WHITE),
             playing: Vec::new(),
             pad_progress: HashMap::new(),
@@ -478,6 +495,7 @@ impl App {
             )),
             monitor_gain: s.monitor_volume.clamp(0.0, 1.0),
             sound_gain: s.sound_volume.clamp(0.0, 1.0),
+            clip_monitor_gain: s.clip_monitor_volume.clamp(0., 1.),
             gate_enabled: s.gate,
             gate_threshold_db: s.gate_threshold_db.clamp(
                 *dsp::GATE_THRESHOLD_RANGE.start(),
@@ -592,6 +610,7 @@ impl App {
             &self.settings.output,
             monitor,
             self.params(),
+            self.voice_selection(),
         ) {
             Ok(engine) => {
                 logfile::info(format_args!(
@@ -961,7 +980,7 @@ impl App {
         if self.quitting {
             return;
         }
-        if self.recorder.is_some() || self.take.is_some() {
+        if self.recorder.is_some() || self.take.is_some() || self.export.is_some() {
             self.confirm_quit = true;
             self.finish_pad_rename(true);
             self.capturing = None;
@@ -985,13 +1004,13 @@ impl App {
         if !self.confirm_quit {
             return;
         }
-        if self.recorder.is_none() && self.take.is_none() {
+        if self.recorder.is_none() && self.take.is_none() && self.export.is_none() {
             self.quit(ctx);
             return;
         }
         let active = self.recorder.is_some();
         let finishing = self.recorder.as_ref().is_some_and(Recorder::is_stopping);
-        let saving = self.recording_save.is_some();
+        let saving = self.recording_save.is_some() || self.export.is_some();
         let dialog = egui::Modal::new(egui::Id::new("quit-recording")).show(ctx, |ui| {
             ui.set_width(340.0);
             ui.heading(if saving {
@@ -1000,7 +1019,7 @@ impl App {
                 "Quit without saving?"
             });
             ui.label(if saving {
-                "Your recording is being saved. OpenMic will close when it finishes."
+                "OpenMic will wait for your audio to finish saving."
             } else if finishing {
                 "OpenMic is finishing your recording. Quitting will discard this take."
             } else if active {
@@ -1094,7 +1113,9 @@ impl App {
 
     /// Work a restart would lose.
     fn update_blocker(&self) -> Option<&'static str> {
-        if self.recording_save.is_some() {
+        if self.export.is_some() {
+            Some("Wait for your export to finish")
+        } else if self.recording_save.is_some() {
             Some("Wait for your recording to finish saving")
         } else if self.recorder.as_ref().is_some_and(Recorder::is_stopping) {
             Some("Wait for your recording to finish")
@@ -1624,6 +1645,16 @@ impl App {
             self.close_trim_editor();
         }
         self.poll_clip_loads(ctx);
+        self.poll_export();
+        if self.hidden || self.page != Page::Voice {
+            self.voice_preview = None;
+        } else if let Some(Ok(player)) = &self.voice_preview {
+            if let Some(err) = player.take_error() {
+                self.voice_preview = Some(Err(err));
+            } else if player.finished() {
+                self.voice_preview = None;
+            }
+        }
         self.pad_durations.poll(ctx);
         self.poll_recording_save(ctx);
         self.poll_recording();
@@ -1706,6 +1737,7 @@ impl eframe::App for App {
         let active_job = self.recorder.is_some()
             || self.mic_test.busy()
             || self.trim_preview.is_some()
+            || matches!(self.voice_preview, Some(Ok(_)))
             || !self.playing.is_empty()
             || self.clip_import.is_some()
             || self.recording_save.is_some()
