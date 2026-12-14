@@ -1,6 +1,6 @@
 [package]
 name = "openmic"
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 description = "Native real-time microphone cleaner and soundboard for Windows and Linux"
 license = "MIT"
@@ -52,6 +52,8 @@ tract-core = "=0.21.4"
 tract-hir = "=0.21.4"
 tract-onnx = "=0.21.4"
 tract-pulse = "=0.21.4"
+prost = "0.11"
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2"] }
 libloading = "0.8.9"
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic", "ndarray"] }
 ort-array = { package = "ndarray", version = "0.16" }

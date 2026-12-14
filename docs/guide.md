@@ -127,6 +127,12 @@ Mute silences both voice modes and invalidates queued conversions. **Bypass** sk
 
 ### Local voice files
 
+In builds with **Download AI Voices**, open **Voice → AI Voice**, turn off **Use AI voice** and click **Download AI Voices**. The installer fetches up to 480 MB from PyPI and Hugging Face on x64 Windows or Linux. It checks the downloads, optimizes the models and installs 16 English voices with local previews. No Python installation is needed. Cancel at any time and click the button again to reuse completed files.
+
+When setup finishes, choose **Voice model** and try **Preview voice**. To shorten the list, turn off **Use AI voice** and uncheck individual voices under **Voice library and external engine → Show in voice list**. This keeps the files on disk. The installer leaves existing references and previews in place. RVC packs remain optional and separate.
+
+#### Manual setup (including v0.21.0)
+
 The Windows library is in `%LOCALAPPDATA%\OpenMic\Voice`. Use trusted runtime files and voices you have permission to use. Model packs retain their own terms of use.
 
 - `runtime\` contains ONNX Runtime 1.22 with DirectML, including `onnxruntime.dll`, `DirectML.dll` and `onnxruntime_providers_shared.dll`. On Linux the equivalent location is `$XDG_DATA_HOME/OpenMic/Voice/runtime/libonnxruntime.so` (usually under `~/.local/share`).

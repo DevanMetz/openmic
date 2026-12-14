@@ -3806,7 +3806,7 @@ dependencies = [
 
 [[package]]
 name = "openmic"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3835,6 +3835,7 @@ dependencies = [
  "ort",
  "parking_lot",
  "pollster",
+ "prost",
  "rand 0.9.5",
  "rand_distr 0.5.1",
  "rfd",
@@ -3857,6 +3858,7 @@ dependencies = [
  "x11rb",
  "xkeysym",
  "zbus",
+ "zip",
 ]
 
 [[package]]
@@ -7049,6 +7051,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d04a6b5381502aa6087c94c669499eb1602eb9c5e8198e534de571f7154809b"
 dependencies = [
  "crc32fast",
+ "flate2",
  "indexmap",
  "memchr",
  "typed-path",

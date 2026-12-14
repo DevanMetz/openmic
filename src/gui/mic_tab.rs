@@ -83,11 +83,90 @@ impl App {
         self.draw_ai_voice(ui);
     }
 
-    fn selected_voice(&self) -> Option<&crate::rvc::Model> {
+    fn visible_voices(&self) -> impl Iterator<Item = &crate::rvc::Model> {
         self.ai_models
             .iter()
+            .filter(|m| !self.settings.hidden_voices.contains(&m.path))
+    }
+
+    fn selected_voice(&self) -> Option<&crate::rvc::Model> {
+        self.visible_voices()
             .find(|m| Some(&m.path) == self.settings.ai_model.as_ref())
-            .or_else(|| self.ai_models.first())
+            .or_else(|| self.visible_voices().next())
+    }
+
+    pub(super) fn poll_voice_install(&mut self) {
+        let Some(job) = &self.voice_install else {
+            return;
+        };
+        let outcome = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
+            Err(_) => Err("Voice installer stopped unexpectedly".into()),
+        };
+        let cancelled = job
+            .progress
+            .cancel
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.voice_install = None;
+        self.ai_models = crate::rvc::models();
+        self.voice_install_status = Some(match outcome {
+            Ok(()) => (
+                "English voices ready. Select a voice and enable Use AI voice.".into(),
+                GREEN,
+            ),
+            Err(_) if cancelled => (
+                "Cancelled. Download again to resume from verified files.".into(),
+                MUTED,
+            ),
+            Err(message) => (format!("Voice setup failed. {message}"), AMBER),
+        });
+    }
+
+    fn draw_voice_install(&mut self, ui: &mut egui::Ui) {
+        use std::sync::atomic::Ordering;
+        if let Some(job) = &self.voice_install {
+            let (fraction, stage) = job.progress.status();
+            let cancelling = job.progress.cancel.load(Ordering::Relaxed);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_width(140.)
+                        .show_percentage(),
+                );
+                ui.label(if cancelling { "Cancelling…" } else { &stage });
+                if ui
+                    .add_enabled(!cancelling, egui::Button::new("Cancel download"))
+                    .clicked()
+                {
+                    job.progress.cancel.store(true, Ordering::Relaxed);
+                }
+            });
+            return;
+        }
+        let installed = self.ai_models.iter().filter(|m| m.natural).count();
+        let total = crate::meanvc::VOICES.len();
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!self.ai_enabled, egui::Button::new("Download AI Voices"))
+                .on_hover_text("Install the local runtime, MeanVC2 models and English voice samples. Existing files are kept.")
+                .on_disabled_hover_text("Turn off Use AI voice before installing.")
+                .clicked() {
+                self.voice_preview = None;
+                self.voice_install_status = None;
+                match crate::voice_install::start() {
+                    Ok(job) => self.voice_install = Some(job),
+                    Err(error) => self.voice_install_status = Some((error.to_string(), AMBER)),
+                }
+            }
+            if installed == total {
+                ui.weak(format!("{total} English voices installed"));
+            } else {
+                ui.weak(format!("{total} English voices · up to 480 MB · runs locally"));
+            }
+        });
+        if let Some((text, color)) = &self.voice_install_status {
+            ui.colored_label(widgets::text_color(ui, *color), text);
+        }
     }
 
     pub(super) fn voice_selection(&self) -> Option<crate::ai_voice::Selection> {
@@ -138,8 +217,12 @@ impl App {
                 let mut restart = false;
                 let mut update = false;
                 let mut monitor_changed = false;
+                if !self.ai_server {
+                    self.draw_voice_install(ui);
+                }
                 ui.horizontal_wrapped(|ui| {
-                    let available = self.ai_server || !self.ai_models.is_empty();
+                    let available = self.ai_server
+                        || (self.voice_install.is_none() && self.selected_voice().is_some());
                     restart |= ui
                         .add_enabled(
                             available,
@@ -155,6 +238,9 @@ impl App {
                             .selected_text(label)
                             .show_ui(ui, |ui| {
                                 for m in &self.ai_models {
+                                    if self.settings.hidden_voices.contains(&m.path) {
+                                        continue;
+                                    }
                                     let selected = self.selected_voice() == Some(m);
                                     if ui.selectable_label(selected, &m.label).clicked() {
                                         if !selected {
@@ -201,7 +287,7 @@ impl App {
                         )
                         .changed();
                 });
-                if !self.ai_server {
+                if !self.ai_server && self.selected_voice().is_some() {
                     ui.horizontal_wrapped(|ui| {
                         if self.selected_voice().is_some_and(|m| m.natural) {
                             ui.label("High quality · English · local CPU");
@@ -243,8 +329,11 @@ impl App {
                     } else {
                         ui.label("Start processing to hear your voice.");
                     }
-                } else if !self.ai_server && self.ai_models.is_empty() {
-                    ui.label("No compatible voices found. Add an RVC model pack and rescan.");
+                } else if !self.ai_server
+                    && !self.ai_models.is_empty()
+                    && self.selected_voice().is_none()
+                {
+                    ui.label("All voices are hidden. Show voices in the voice library.");
                 }
                 ui.collapsing("Voice library and external engine", |ui| {
                     if !self.ai_server {
@@ -255,13 +344,38 @@ impl App {
                             folder.display()
                         ));
                         if ui
-                            .add_enabled(!self.ai_enabled, egui::Button::new("Rescan models"))
+                            .add_enabled(
+                                !self.ai_enabled && self.voice_install.is_none(),
+                                egui::Button::new("Rescan models"),
+                            )
                             .clicked()
                         {
                             self.ai_models = crate::rvc::models();
+                            self.voice_install_status = None;
+                        }
+                        if !self.ai_models.is_empty() {
+                            ui.label("Show in voice list");
+                            ui.add_enabled_ui(
+                                !self.ai_enabled && self.voice_install.is_none(),
+                                |ui| {
+                                    let hidden = &mut self.settings.hidden_voices;
+                                    for model in &self.ai_models {
+                                        let mut visible = !hidden.contains(&model.path);
+                                        if ui.checkbox(&mut visible, &model.label).changed() {
+                                            if visible {
+                                                hidden.retain(|path| path != &model.path);
+                                            } else {
+                                                hidden.push(model.path.clone());
+                                            }
+                                            self.voice_preview = None;
+                                            update = true;
+                                        }
+                                    }
+                                },
+                            );
                         }
                     }
-                    ui.add_enabled_ui(!self.ai_enabled, |ui| {
+                    ui.add_enabled_ui(!self.ai_enabled && self.voice_install.is_none(), |ui| {
                         ui.checkbox(
                             &mut self.ai_server,
                             "Use external VCClient for Beatrice or RVC",
@@ -1171,6 +1285,47 @@ mod tests {
     }
 
     #[test]
+    fn voice_installer_offers_download_and_cancel_on_first_launch() {
+        let mut app = routing_app(false);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let size = egui::vec2(740., 1400.);
+        let check_button = |app: &mut App, name: &str| {
+            for _ in 0..3 {
+                draw_voice(app, &ctx, size, vec![]);
+            }
+            let output = draw_voice(app, &ctx, size, vec![]);
+            let tree = output.platform_output.accesskit_update.unwrap();
+            assert!(
+                tree.nodes.iter().any(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Button
+                        && node.label() == Some(name)
+                        && !node.is_disabled()
+                }),
+                "Missing {name}"
+            );
+        };
+        check_button(&mut app, "Download AI Voices");
+        let (tx, result) = crossbeam_channel::bounded(1);
+        app.voice_install = Some(crate::voice_install::Job {
+            progress: Default::default(),
+            result,
+        });
+        check_button(&mut app, "Cancel download");
+        tx.send(Err("offline".into())).unwrap();
+        app.poll_voice_install();
+        assert!(
+            app.voice_install_status
+                .as_ref()
+                .unwrap()
+                .0
+                .contains("offline")
+        );
+        check_button(&mut app, "Download AI Voices");
+        assert!(!app.ai_enabled);
+    }
+
+    #[test]
     fn native_selection_follows_the_saved_model_and_resets_to_off() {
         let mut app = routing_app(false);
         app.ai_models = ["One", "Two"]
@@ -1190,6 +1345,11 @@ mod tests {
             panic!("expected native model")
         };
         assert_eq!(model.label, "Two");
+        app.settings.hidden_voices.push("Two".into());
+        assert_eq!(app.selected_voice().unwrap().label, "One");
+        app.settings.hidden_voices.push("One".into());
+        assert!(app.voice_selection().is_none());
+        app.settings.hidden_voices.clear();
         app.ai_models.clear();
         assert!(app.voice_selection().is_none());
     }

@@ -16,6 +16,10 @@ const SOURCE: usize = 400;
 const FADE: usize = SOURCE;
 
 pub fn root() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("OPENMIC_TEST_VOICE_ROOT") {
+        return dir.into();
+    }
     directories::BaseDirs::new()
         .expect("user profile")
         .data_local_dir()
@@ -83,25 +87,30 @@ pub fn models() -> Vec<Model> {
 }
 
 pub(crate) fn init() -> Result<()> {
+    // A user can now install a missing runtime without restarting OpenMic.
+    let runtime = root().join("runtime");
+    let path = runtime.join(if cfg!(windows) {
+        "onnxruntime.dll"
+    } else {
+        "libonnxruntime.so"
+    });
+    ensure!(path.is_absolute() && path.is_file(), "Missing ONNX Runtime");
+    #[cfg(windows)]
+    ensure!(
+        runtime.join("DirectML.dll").is_file(),
+        "Missing DirectML.dll"
+    );
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     let result = INIT.get_or_init(|| {
         std::panic::catch_unwind(|| -> Result<()> {
-            let runtime = root().join("runtime");
             #[cfg(windows)]
             {
                 // Pin the sibling DirectML dependency before ORT resolves it by name.
                 static DML: OnceLock<libloading::Library> = OnceLock::new();
                 let path = runtime.join("DirectML.dll");
-                ensure!(path.is_absolute() && path.is_file(), "Missing DirectML.dll");
                 // SAFETY: fixed application runtime location, independent of voice model paths.
                 let _ = DML.set(unsafe { libloading::Library::new(path) }?);
             }
-            let path = runtime.join(if cfg!(windows) {
-                "onnxruntime.dll"
-            } else {
-                "libonnxruntime.so"
-            });
-            ensure!(path.is_absolute() && path.is_file(), "Missing ONNX Runtime");
             ort::init_from(path.to_string_lossy()).commit()?;
             Ok(())
         })

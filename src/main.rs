@@ -32,6 +32,7 @@ mod tray;
 mod update;
 mod virtual_mic;
 mod viz;
+mod voice_install;
 #[cfg(target_os = "linux")]
 mod wayland_type;
 mod widgets;

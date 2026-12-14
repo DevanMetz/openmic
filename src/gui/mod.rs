@@ -192,6 +192,8 @@ pub struct App {
     outputs: Vec<String>,
     page: Page,
     ai_models: Vec<crate::rvc::Model>,
+    voice_install: Option<crate::voice_install::Job>,
+    voice_install_status: Option<Status>,
     ai_pass: bool,
     ai_server: bool,
     ai_gpu: bool,
@@ -400,6 +402,8 @@ impl App {
             outputs: Vec::new(),
             page: Page::Voice,
             ai_models: Vec::new(),
+            voice_install: None,
+            voice_install_status: None,
             ai_pass: false,
             ai_server: false,
             ai_gpu: cfg!(windows),
@@ -1641,6 +1645,7 @@ impl App {
             return;
         }
         self.poll_engine();
+        self.poll_voice_install();
         if self.hidden || self.page != Page::Soundboard {
             self.close_trim_editor();
         }
@@ -1735,6 +1740,7 @@ impl eframe::App for App {
         // meter strip, progress bar, or spinner is actually visible; slower
         // ticks on static pages and when idle so CPU/GPU stay near zero.
         let active_job = self.recorder.is_some()
+            || self.voice_install.is_some()
             || self.mic_test.busy()
             || self.trim_preview.is_some()
             || matches!(self.voice_preview, Some(Ok(_)))

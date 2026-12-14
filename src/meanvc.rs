@@ -17,7 +17,7 @@ const WIDTH: usize = 256;
 const FADE: usize = 320;
 const KEEP: usize = 192;
 
-const VOICES: &[(&str, &str)] = &[
+pub(crate) const VOICES: &[(&str, &str)] = &[
     ("af_heart", "Heart · US English"),
     ("af_bella", "Bella · US English"),
     ("af_kore", "Kore · US English"),

@@ -332,7 +332,12 @@ fn remove_model_files(dir: &Path) -> Result<()> {
     }
 }
 
-fn valid_model_file(path: &Path, size: u64, digest: &str, cancel: &AtomicBool) -> Result<bool> {
+pub(crate) fn valid_model_file(
+    path: &Path,
+    size: u64,
+    digest: &str,
+    cancel: &AtomicBool,
+) -> Result<bool> {
     if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size) {
         return Ok(false);
     }
