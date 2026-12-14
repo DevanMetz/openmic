@@ -27,6 +27,13 @@ const VOICES: &[(&str, &str)] = &[
     ("bf_alice", "Alice · UK English"),
     ("bf_emma", "Emma · UK English"),
     ("bf_isabella", "Isabella · UK English"),
+    ("am_michael", "Michael · US English · Male"),
+    ("am_echo", "Echo · US English · Male"),
+    ("am_fenrir", "Fenrir · US English · Male"),
+    ("am_puck", "Puck · US English · Male"),
+    ("bm_daniel", "Daniel · UK English · Male"),
+    ("bm_george", "George · UK English · Male"),
+    ("bm_lewis", "Lewis · UK English · Male"),
 ];
 
 pub fn models(dir: &Path) -> Vec<rvc::Model> {
@@ -427,14 +434,18 @@ mod tests {
             "vocoder.onnx",
             "af_nova.wav",
             "bf_emma.wav",
+            "am_michael.wav",
+            "bm_george.wav",
             "other.wav",
         ] {
             std::fs::write(dir.join(file), []).unwrap();
         }
         let found = models(dir);
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), 4);
         assert_eq!(found[0].path, dir.join("af_nova.wav"));
         assert_eq!(found[1].label, "Emma · UK English");
+        assert_eq!(found[2].label, "Michael · US English · Male");
+        assert_eq!(found[3].label, "George · UK English · Male");
         std::fs::write(dir.join("af_heart.wav"), []).unwrap();
         assert_eq!(models(dir)[0].path, dir.join("af_heart.wav"));
     }

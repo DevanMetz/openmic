@@ -2,7 +2,7 @@
 
 OpenMic cleans your microphone, applies voice effects and mixes soundboard clips into a virtual mic for Discord, OBS and other apps. Audio processing runs locally on Windows and Linux.
 
-**[Download v0.20.0](https://github.com/DevanMetz/openmic/releases/tag/v0.20.0)** · [User guide](docs/guide.md) · [Build from source](CONTRIBUTING.md) · [MIT license](LICENSE)
+**[Download v0.21.0](https://github.com/DevanMetz/openmic/releases/tag/v0.21.0)** · [User guide](docs/guide.md) · [Build from source](CONTRIBUTING.md) · [MIT license](LICENSE)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/v0.20.0/voice-light.png">
@@ -22,12 +22,10 @@ OpenMic cleans your microphone, applies voice effects and mixes soundboard clips
 
 ## Quick start
 
-1. On **Windows**, install [VB-CABLE](https://vb-audio.com/Cable/) and run the [x64 executable](https://github.com/DevanMetz/openmic/releases/download/v0.20.0/openmic-v0.20.0-windows-x64.exe). On **Linux**, extract the [x86-64 archive](https://github.com/DevanMetz/openmic/releases/download/v0.20.0/openmic-v0.20.0-linux-x86_64.tar.gz) and run `./openmic` with [PulseAudio or PipeWire and pactl](docs/guide.md#linux).
+1. On **Windows**, install [VB-CABLE](https://vb-audio.com/Cable/) and run the [x64 executable](https://github.com/DevanMetz/openmic/releases/download/v0.21.0/openmic-v0.21.0-windows-x64.exe). On **Linux**, extract the [x86-64 archive](https://github.com/DevanMetz/openmic/releases/download/v0.21.0/openmic-v0.21.0-linux-x86_64.tar.gz) and run `./openmic` with [PulseAudio or PipeWire and pactl](docs/guide.md#linux).
 2. In **Voice**, select your microphone and click **Start**.
 3. In your chat app, select **CABLE Output** on Windows or **OpenMic Microphone** on Linux.
 
-## New in v0.20.0
+## New in v0.21.0
 
-- Lower **Hear soundboard** without changing what others hear.
-- Choose **Edit → Export Sound** to save a trimmed clip as a WAV.
-- Try [AI Voice](docs/guide.md#local-voice-files) with pass-through and local previews. The runtime, models and preview files are installed separately.
+[AI Voice](docs/guide.md#local-voice-files) now supports seven male voices in US and UK English. Install the runtime, models, voice references and previews separately.
