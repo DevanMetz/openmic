@@ -1,13 +1,14 @@
 //! Offline voice library provisioning. Only the pinned runtime and models need a network.
 use crate::{
-    dictation::{check_download_cancelled, download_agent, read_download_chunk, valid_model_file},
+    download::{check_download_cancelled, download_agent, valid_model_file, verified_download},
     meanvc::VOICES,
 };
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Cursor, Read, Write},
+    io::{Cursor, Read},
     path::Path,
     sync::{
         Arc,
@@ -69,28 +70,81 @@ const WHEEL: (&str, u64, &str) = (
     16393496,
     "b978aa63a9a22095479c38371a9b359d4c15173cbb164eaad5f2cd27d666aa65",
 );
+type Artifact<'a> = (&'a str, u64, &'a str);
+type Library<'a> = (&'a str, &'a str, u64, &'a str);
+
+struct Pack<'a> {
+    base: &'a str,
+    wheel: Artifact<'a>,
+    files: &'a [Artifact<'a>],
+    libs: &'a [Library<'a>],
+    graphs: &'a [Artifact<'a>],
+}
+
+// Uncompressed entries from the SHA-256 pinned wheels above.
 #[cfg(windows)]
-const LIBS: &[(&str, &str)] = &[
-    ("DirectML.dll", "DirectML.dll"),
+const LIBS: &[Library<'_>] = &[
+    (
+        "DirectML.dll",
+        "DirectML.dll",
+        18527792,
+        "6d0ea386fec867351dbd2a5d507c011f5974dbd9243161365e9685a9e1052bfe",
+    ),
     (
         "onnxruntime_providers_shared.dll",
         "onnxruntime_providers_shared.dll",
+        21576,
+        "fc635cf6412e004d7bd3e3982480f34ce5be802cf0a60426852e29fd0338aafd",
     ),
-    ("onnxruntime.dll", "onnxruntime.dll"),
+    (
+        "onnxruntime.dll",
+        "onnxruntime.dll",
+        20295728,
+        "7381e5fd8eff15db96fbda70fbdbe639480f5c7dec6eab2a71f489a8548b65f8",
+    ),
 ];
 #[cfg(not(windows))]
-const LIBS: &[(&str, &str)] = &[
+const LIBS: &[Library<'_>] = &[
     (
         "libonnxruntime_providers_shared.so",
         "libonnxruntime_providers_shared.so",
+        14632,
+        "e4706ea02be3999167f000bb1ff7391c86e95d2d96f78eb33225c14b172a8451",
     ),
-    ("libonnxruntime.so.1.22.0", "libonnxruntime.so"),
+    (
+        "libonnxruntime.so.1.22.0",
+        "libonnxruntime.so",
+        21050608,
+        "7520bc1b4f649ee8fa956442a66ded303e8fd3b465b0159b7e893bdc87df4e38",
+    ),
 ];
+const PACK: Pack<'_> = Pack {
+    base: BASE,
+    wheel: WHEEL,
+    files: FILES,
+    libs: LIBS,
+    graphs: &[
+        (
+            "dit_120ms",
+            71256011,
+            "7cf06462fefed034c096d7ed146faaac321e4e157bec8f5da42296402ddc7c5e",
+        ),
+        (
+            "vocoder",
+            33201085,
+            "00adbe4e155acdff55b1cf7aa1c5731f059cda9db51d8d9a9ff79586d23df27f",
+        ),
+    ],
+};
+
+#[cfg(test)]
+pub(crate) mod fixture;
 
 #[derive(Default)]
 pub struct Progress {
     pub cancel: AtomicBool,
     done: AtomicU64,
+    total: AtomicU64,
     stage: parking_lot::Mutex<String>,
 }
 impl Progress {
@@ -98,7 +152,7 @@ impl Progress {
         *self.stage.lock() = name.into();
     }
     pub fn status(&self) -> (f32, String) {
-        let total = WHEEL.1 + FILES.iter().map(|f| f.1).sum::<u64>();
+        let total = self.total.load(Ordering::Relaxed).max(1);
         (
             self.done.load(Ordering::Relaxed) as f32 / total as f32,
             self.stage.lock().clone(),
@@ -118,58 +172,22 @@ pub fn start() -> Result<Job> {
     let progress = Arc::new(Progress::default());
     let p = progress.clone();
     let (tx, result) = crossbeam_channel::bounded(1);
+    #[cfg(test)]
+    let fixture = fixture::current();
     std::thread::Builder::new()
         .name("voice-installer".into())
         .spawn(move || {
-            let outcome = install(&crate::rvc::root(), &p).map_err(|e| format!("{e:#}"));
+            let root = crate::rvc::root();
+            #[cfg(test)]
+            let test_pack = fixture.as_ref().map(fixture::Source::pack);
+            #[cfg(test)]
+            let pack = test_pack.as_ref().unwrap_or(&PACK);
+            #[cfg(not(test))]
+            let pack = &PACK;
+            let outcome = install(&root, &p, pack).map_err(|e| format!("{e:#}"));
             let _ = tx.send(outcome);
         })?;
     Ok(Job { progress, result })
-}
-
-fn verified_copy(
-    mut input: impl Read,
-    mut output: impl Write,
-    size: u64,
-    digest: &str,
-    p: &Progress,
-) -> Result<()> {
-    let mut hash = Sha256::new();
-    let mut count = 0;
-    let mut buf = vec![0; 65536];
-    loop {
-        let n = read_download_chunk(&mut input, &mut buf, &p.cancel)?;
-        if n == 0 {
-            break;
-        }
-        count += n as u64;
-        ensure!(count <= size, "Download exceeded expected size");
-        output.write_all(&buf[..n])?;
-        hash.update(&buf[..n]);
-        p.done.fetch_add(n as u64, Ordering::Relaxed);
-    }
-    ensure!(count == size, "Incomplete download");
-    ensure!(
-        format!("{:x}", hash.finalize()) == digest,
-        "Checksum mismatch"
-    );
-    output.flush()?;
-    check_download_cancelled(&p.cancel)
-}
-
-fn download(
-    agent: &ureq::Agent,
-    dir: &Path,
-    url: &str,
-    size: u64,
-    digest: &str,
-    p: &Progress,
-) -> Result<NamedTempFile> {
-    check_download_cancelled(&p.cancel)?;
-    let mut tmp = NamedTempFile::new_in(dir)?;
-    let body = agent.get(url).call()?.into_body();
-    verified_copy(body.into_reader(), &mut tmp, size, digest, p)?;
-    Ok(tmp)
 }
 
 // Only named entries from the verified wheel or signed-in-app samples are read.
@@ -203,7 +221,53 @@ fn samples(dir: &Path, p: &Progress) -> Result<()> {
     Ok(())
 }
 
-fn install(root: &Path, p: &Progress) -> Result<()> {
+#[derive(PartialEq, Eq)]
+enum Health {
+    Missing,
+    Verified,
+    Damaged,
+}
+
+fn inspect(path: &Path, size: u64, digest: &str, p: &Progress) -> Result<Health> {
+    check_download_cancelled(&p.cancel)?;
+    if !path.try_exists()? {
+        return Ok(Health::Missing);
+    }
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        "Move {} aside before installing",
+        path.display()
+    );
+    Ok(if valid_model_file(path, size, digest, &p.cancel)? {
+        Health::Verified
+    } else {
+        Health::Damaged
+    })
+}
+
+// Only managed binaries and graphs enter this path. Keep a recoverable copy
+// of mismatched manual installations. Samples always use unpack's no-clobber policy.
+fn publish(tmp: NamedTempFile, dest: &Path, health: Health, p: &Progress) -> Result<()> {
+    check_download_cancelled(&p.cancel)?;
+    if health == Health::Damaged {
+        let mut backup = tempfile::Builder::new()
+            .prefix(&format!(
+                "{}.backup-",
+                dest.file_name().unwrap().to_string_lossy()
+            ))
+            .tempfile_in(dest.parent().unwrap())?;
+        std::io::copy(&mut fs::File::open(dest)?, &mut backup)?;
+        check_download_cancelled(&p.cancel)?;
+        backup.keep()?;
+        tmp.persist(dest)
+            .with_context(|| format!("Close apps using {} and retry", dest.display()))?;
+    } else {
+        tmp.persist_noclobber(dest)?;
+    }
+    Ok(())
+}
+
+fn install(root: &Path, p: &Progress, pack: &Pack<'_>) -> Result<()> {
     ensure!(
         cfg!(target_arch = "x86_64"),
         "Automatic voice setup requires x86-64"
@@ -213,59 +277,96 @@ fn install(root: &Path, p: &Progress) -> Result<()> {
     fs::create_dir_all(&dir)?;
     fs::create_dir_all(&runtime)?;
     let agent = download_agent(Duration::from_secs(30));
+    let (url, wheel_size, wheel_digest) = pack.wheel;
+    p.total.store(
+        wheel_size + pack.files.iter().map(|f| f.1).sum::<u64>(),
+        Ordering::Relaxed,
+    );
     p.stage("Checking ONNX Runtime");
-    if LIBS.iter().all(|(_, name)| runtime.join(name).is_file()) {
-        p.done.fetch_add(WHEEL.1, Ordering::Relaxed);
+    let mut repairs = Vec::new();
+    for &(entry, name, size, digest) in pack.libs {
+        let path = runtime.join(name);
+        let health = inspect(&path, size, digest, p)?;
+        if health != Health::Verified {
+            repairs.push((entry, path, size, digest, health));
+        }
+    }
+    let notices = ["LICENSE", "ThirdPartyNotices.txt"];
+    if repairs.is_empty() && notices.iter().all(|name| runtime.join(name).is_file()) {
+        p.done.fetch_add(wheel_size, Ordering::Relaxed);
     } else {
         p.stage("Downloading ONNX Runtime");
-        let wheel =
-            download(&agent, &runtime, WHEEL.0, WHEEL.1, WHEEL.2, p).context("ONNX Runtime")?;
+        let wheel = verified_download(
+            &agent,
+            &runtime,
+            url,
+            wheel_size,
+            wheel_digest,
+            &p.done,
+            &p.cancel,
+        )
+        .context("ONNX Runtime")?;
         let mut archive = zip::ZipArchive::new(wheel.reopen()?)?;
-        for name in ["LICENSE", "ThirdPartyNotices.txt"] {
+        for name in notices {
             unpack(
                 &mut archive,
                 &format!("onnxruntime/{name}"),
                 &runtime.join(name),
             )?;
         }
-        for (name, dest) in LIBS {
-            check_download_cancelled(&p.cancel)?;
-            unpack(
-                &mut archive,
-                &format!("onnxruntime/capi/{name}"),
-                &runtime.join(dest),
+        for (entry, path, size, digest, health) in repairs {
+            let mut tmp = NamedTempFile::new_in(&runtime)?;
+            let input = archive.by_name(&format!("onnxruntime/capi/{entry}"))?;
+            crate::download::verified_copy(
+                input,
+                &mut tmp,
+                size,
+                digest,
+                &AtomicU64::default(),
+                &p.cancel,
             )?;
+            publish(tmp, &path, health, p)?;
         }
     }
-    for &(remote, size, digest) in FILES {
-        check_download_cancelled(&p.cancel)?;
+    for &(remote, size, digest) in pack.files {
         let name = remote.trim_start_matches("int8/");
         let path = dir.join(name);
         p.stage(format!("Checking {name}"));
-        if valid_model_file(&path, size, digest, &p.cancel)? {
+        let health = inspect(&path, size, digest, p)?;
+        if health == Health::Verified {
             p.done.fetch_add(size, Ordering::Relaxed);
             continue;
         }
-        ensure!(
-            !path.exists(),
-            "Unexpected file at {}. Move it aside and retry.",
-            path.display()
-        );
         p.stage(format!("Downloading {name}"));
-        let file = download(&agent, &dir, &format!("{BASE}/{remote}"), size, digest, p)
-            .with_context(|| format!("Download {name}"))?;
-        file.persist_noclobber(path)?;
+        let file = verified_download(
+            &agent,
+            &dir,
+            &format!("{}/{remote}", pack.base),
+            size,
+            digest,
+            &p.done,
+            &p.cancel,
+        )
+        .with_context(|| format!("Download {name}"))?;
+        publish(file, &path, health, p)?;
     }
-    for name in ["dit_120ms", "vocoder"] {
+    for &(name, size, digest) in pack.graphs {
         let dest = dir.join(format!("{name}.static.onnx"));
-        if !dest.exists() {
+        let health = inspect(&dest, size, digest, p)?;
+        if health != Health::Verified {
             p.stage("Optimizing for real-time speech");
-            check_download_cancelled(&p.cancel)?;
             let data = expand(&fs::read(dir.join(format!("{name}.onnx")))?)?;
             let mut tmp = NamedTempFile::new_in(&dir)?;
-            tmp.write_all(&data)?;
-            check_download_cancelled(&p.cancel)?;
-            tmp.persist_noclobber(dest)?;
+            crate::download::verified_copy(
+                data.as_slice(),
+                &mut tmp,
+                size,
+                digest,
+                &AtomicU64::default(),
+                &p.cancel,
+            )
+            .with_context(|| format!("Check optimized {name}"))?;
+            publish(tmp, &dest, health, p)?;
         }
     }
     p.stage("Installing voices and previews");
@@ -355,7 +456,9 @@ mod tests {
     fn verifies_size_hash_and_cancellation() {
         let p = Progress::default();
         let digest = format!("{:x}", Sha256::digest(b"abc"));
-        let check = |s: &[u8]| verified_copy(s, Vec::new(), 3, &digest, &p);
+        let check = |s: &[u8]| {
+            crate::download::verified_copy(s, Vec::new(), 3, &digest, &p.done, &p.cancel)
+        };
         check(b"abc").unwrap();
         for bad in [b"ab".as_slice(), b"abcd", b"def"] {
             assert!(check(bad).is_err());
@@ -388,22 +491,43 @@ mod tests {
         let dir = std::path::PathBuf::from(std::env::var_os("OPENMIC_TEST_VOICE_ROOT").unwrap());
         assert_eq!(dir, crate::rvc::root());
         let p = Progress::default();
-        install(&dir, &p).unwrap();
+        install(&dir, &p, &PACK).unwrap();
         assert_eq!(p.status().0, 1.);
         assert_eq!(crate::rvc::models().len(), VOICES.len());
         let mut voice = crate::meanvc::Natural::load(&dir.join("MeanVC2/am_michael.wav")).unwrap();
         let audio = crate::decode::load_clip(&dir.join("MeanVC2/af_heart.wav")).unwrap();
         let mut peak = 0f32;
+        let mut converted = Vec::new();
+        let mut times = Vec::new();
         for frame in audio
             .as_chunks::<{ crate::meanvc::BLOCK * crate::dsp::FRAME }>()
             .0
             .iter()
             .take(12)
         {
-            for v in voice.process(frame).unwrap() {
+            let start = std::time::Instant::now();
+            let output = voice.process(frame).unwrap();
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+            for v in output {
+                assert!(v.is_finite());
+                converted.push(v);
                 peak = peak.max(v.abs());
             }
         }
         assert!(peak > 0.01);
+        if let Some(out) = std::env::var_os("OPENMIC_EVIDENCE_DIR") {
+            let out = Path::new(&out);
+            crate::record::export_pad(
+                &out.join("converted.wav"),
+                &dir.join("MeanVC2/af_heart.wav"),
+                &crate::dsp::Clip::new(0, Arc::new(converted), 1.),
+            )
+            .unwrap();
+            crate::evidence(
+                "timing.json",
+                serde_json::json!({"block_ms": crate::meanvc::BLOCK*10,
+                "compute_ms":times, "peak":peak, "voices": VOICES.len(), "bytes":p.done.load(Ordering::Relaxed)}),
+            );
+        }
     }
 }

@@ -3,8 +3,7 @@
 //! triangle meshes with anti-aliasing already baked in (feathered edges),
 //! and its font atlas as plain RGBA, so filling triangles is enough.
 //!
-//! `cargo test --release -- --ignored snapshot` writes PNGs (via a PPM and
-//! Python's Pillow) to `target/snapshots/`.
+//! `cargo test --locked -- --ignored snapshot` writes PNGs to `target/snapshots/`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -116,35 +115,27 @@ impl Canvas {
     }
 
     fn save_png(&self, name: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("snapshots");
+        let dir = std::env::var_os("OPENMIC_EVIDENCE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/snapshots"));
         std::fs::create_dir_all(&dir).unwrap();
-        let ppm = dir.join(format!("{name}.ppm"));
-        let mut bytes = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
-        for p in &self.pixels {
-            bytes.extend(
+        let path = dir.join(format!("{name}.png"));
+        let rgb: Vec<u8> = self
+            .pixels
+            .iter()
+            .flat_map(|p| {
                 p[..3]
                     .iter()
-                    .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8),
-            );
-        }
-        std::fs::write(&ppm, bytes).unwrap();
-        let png = dir.join(format!("{name}.png"));
-        let status = std::process::Command::new("python")
-            .args([
-                "-c",
-                "import sys; from PIL import Image; Image.open(sys.argv[1]).save(sys.argv[2])",
-            ])
-            .arg(&ppm)
-            .arg(&png)
-            .status();
-        if status.is_ok_and(|s| s.success()) {
-            let _ = std::fs::remove_file(&ppm);
-            png
-        } else {
-            ppm
-        }
+                    .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
+            })
+            .collect();
+        let file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        let mut encoder = png::Encoder::new(file, self.width as u32, self.height as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&rgb).unwrap();
+        writer.finish().unwrap();
+        path
     }
 }
 

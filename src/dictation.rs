@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
+#[cfg(test)]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,20 +13,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use crate::config;
+#[cfg(test)]
+use crate::download::read_download_chunk;
+use crate::download::{
+    check_download_cancelled, download_agent, valid_model_file, verified_download,
+};
+use crate::dsp;
+use crate::record::Take;
 use anyhow::{Context, Result, bail};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::whisper::{self as m, Config, model::Whisper};
 use crossbeam_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
-use ureq::unversioned::transport::{
-    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
-};
-
-use crate::config;
-use crate::dsp;
-use crate::record::Take;
 
 pub fn entry_hint() -> &'static str {
     #[cfg(target_os = "linux")]
@@ -330,29 +333,6 @@ fn remove_model_files(dir: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("remove {}", dir.display())),
     }
-}
-
-pub(crate) fn valid_model_file(
-    path: &Path,
-    size: u64,
-    digest: &str,
-    cancel: &AtomicBool,
-) -> Result<bool> {
-    if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size) {
-        return Ok(false);
-    }
-    let mut file = File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut chunk = vec![0u8; 1 << 16];
-    loop {
-        check_download_cancelled(cancel)?;
-        let n = file.read(&mut chunk)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&chunk[..n]);
-    }
-    Ok(format!("{:x}", hash.finalize()) == digest)
 }
 
 const MODEL_FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];
@@ -744,110 +724,6 @@ fn transcription_event(
 
 // ---- download ---------------------------------------------------------------
 
-/// ureq's body timeout covers the whole download. Cap each I/O instead so
-/// large models can keep downloading, but a stalled read cannot block Cancel
-/// indefinitely. This uses ureq's public, unversioned transport extension API.
-#[derive(Debug)]
-struct DownloadConnector(Duration);
-
-impl Connector for DownloadConnector {
-    type Out = DownloadTransport;
-
-    fn connect(
-        &self,
-        details: &ConnectionDetails,
-        chained: Option<()>,
-    ) -> Result<Option<Self::Out>, ureq::Error> {
-        Ok(DefaultConnector::default()
-            .connect(details, chained)?
-            .map(|inner| DownloadTransport {
-                inner,
-                idle_timeout: self.0,
-            }))
-    }
-}
-
-#[derive(Debug)]
-struct DownloadTransport {
-    inner: Box<dyn Transport>,
-    idle_timeout: Duration,
-}
-
-impl DownloadTransport {
-    fn timeout(&self, mut timeout: NextTimeout) -> NextTimeout {
-        let idle = ureq::unversioned::transport::time::Duration::Exact(self.idle_timeout);
-        if timeout.after > idle {
-            timeout.after = idle;
-        }
-        timeout
-    }
-}
-
-impl Transport for DownloadTransport {
-    fn buffers(&mut self) -> &mut dyn Buffers {
-        self.inner.buffers()
-    }
-
-    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.inner.transmit_output(amount, self.timeout(timeout))
-    }
-
-    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        self.inner.await_input(self.timeout(timeout))
-    }
-
-    fn is_open(&mut self) -> bool {
-        self.inner.is_open()
-    }
-
-    fn is_tls(&self) -> bool {
-        self.inner.is_tls()
-    }
-}
-
-pub(crate) fn download_agent(idle_timeout: Duration) -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .build(),
-        )
-        .timeout_resolve(Some(idle_timeout))
-        .timeout_connect(Some(idle_timeout))
-        .timeout_send_request(Some(idle_timeout))
-        .timeout_recv_response(Some(idle_timeout))
-        // A pooled connection the server has just closed fails the next
-        // request ("peer disconnected"). Downloads are few and large, so a
-        // fresh connection per request costs nothing.
-        .max_idle_connections(0)
-        .max_idle_connections_per_host(0)
-        .build();
-    ureq::Agent::with_parts(
-        config,
-        DownloadConnector(idle_timeout),
-        ureq::unversioned::resolver::DefaultResolver::default(),
-    )
-}
-
-pub(crate) fn check_download_cancelled(cancel: &AtomicBool) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        bail!("download cancelled");
-    }
-    Ok(())
-}
-
-pub(crate) fn read_download_chunk(
-    reader: &mut impl Read,
-    buf: &mut [u8],
-    cancel: &AtomicBool,
-) -> Result<usize> {
-    check_download_cancelled(cancel)?;
-    let read = reader.read(buf);
-    // Prefer the requested cancellation over the I/O timeout that woke us.
-    check_download_cancelled(cancel)?;
-    Ok(read?)
-}
-
 fn download_model(
     model: SpeechModel,
     done: &AtomicU64,
@@ -867,51 +743,12 @@ fn download_model(
             continue;
         }
         let url = format!("https://huggingface.co/openai/{repo}/resolve/{revision}/{name}");
-        let response = agent.get(&url).call();
+        total.fetch_add(size, Ordering::Relaxed);
+        let tmp = verified_download(&agent, &dir, &url, size, digest, done, cancel)
+            .with_context(|| format!("download {name}"))?;
         check_download_cancelled(cancel)?;
-        let response = response.with_context(|| format!("download {name}"))?;
-        let body = response.into_body();
-        let expected = body.content_length();
-        if let Some(len) = expected {
-            total.fetch_add(len, Ordering::Relaxed);
-        }
-        let partial = dir.join(format!("{name}.part"));
-        let result = (|| -> Result<()> {
-            let mut out =
-                File::create(&partial).with_context(|| format!("create {}", partial.display()))?;
-            let mut reader = body.into_reader();
-            let mut buf = vec![0u8; 1 << 16];
-            let mut got = 0u64;
-            let mut hash = Sha256::new();
-            loop {
-                let n = read_download_chunk(&mut reader, &mut buf, cancel)
-                    .with_context(|| format!("download {name}"))?;
-                if n == 0 {
-                    break;
-                }
-                if got + n as u64 > size {
-                    bail!("{name} exceeds its expected size");
-                }
-                hash.update(&buf[..n]);
-                out.write_all(&buf[..n]).context("save model")?;
-                got += n as u64;
-                done.fetch_add(n as u64, Ordering::Relaxed);
-            }
-            out.flush().context("save model")?;
-            if got != size || expected.is_some_and(|len| len != got) {
-                bail!("{name} download was cut short");
-            }
-            if format!("{:x}", hash.finalize()) != digest {
-                bail!("{name} checksum mismatch. Retry the download.");
-            }
-            check_download_cancelled(cancel)?;
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let _ = fs::remove_file(&partial);
-            return Err(e);
-        }
-        fs::rename(&partial, &path).with_context(|| format!("save {}", path.display()))?;
+        tmp.persist(&path)
+            .with_context(|| format!("save {}", path.display()))?;
     }
     let marker = dir.join(".needs-repair");
     if marker.exists() {

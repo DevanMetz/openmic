@@ -435,7 +435,7 @@ fn external_actions_do_not_replay_after_focus_or_navigation_changes() {
 }
 
 #[test]
-#[ignore = "writes external action keyboard screenshots; needs Python with Pillow"]
+#[ignore = "writes external action keyboard screenshots"]
 fn snapshot_external_actions_keyboard() {
     struct External {
         app: App,

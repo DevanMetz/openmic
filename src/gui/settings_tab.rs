@@ -3250,7 +3250,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes Settings focus after height-only resizing; needs Python with Pillow"]
+    #[ignore = "writes Settings focus after height-only resizing"]
     fn snapshot_settings_focus_after_resizing() {
         use egui::accesskit::{Action, ActionRequest, TreeId};
         for (control, label) in [
@@ -3321,7 +3321,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes shortcut clearing screenshots; needs Python with Pillow"]
+    #[ignore = "writes shortcut clearing screenshots"]
     fn snapshot_shortcut_focus_after_clearing() {
         use egui::accesskit::{Action, ActionRequest, TreeId};
         for (page, page_name, label, slot) in [
@@ -3415,7 +3415,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes shortcut capture workflow screenshots; needs Python with Pillow"]
+    #[ignore = "writes shortcut capture workflow screenshots"]
     fn snapshot_shortcut_capture_keyboard_workflow() {
         use egui::accesskit::{Action, ActionRequest, TreeId};
         let dir = tempfile::tempdir().unwrap();
@@ -3706,7 +3706,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes responsive shortcut editor screenshots; needs Python with Pillow"]
+    #[ignore = "writes responsive shortcut editor screenshots"]
     fn snapshot_responsive_shortcut_editors() {
         use egui::accesskit::{Action, ActionRequest, TreeId};
         for (page, page_name, label) in [
@@ -3972,7 +3972,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes speech-model menu and focus screenshots; needs Python with Pillow"]
+    #[ignore = "writes speech-model menu and focus screenshots"]
     fn snapshot_dictation_model_menu() {
         use egui::accesskit::{Action, ActionRequest, Role, TreeId};
         for (zoom, scale) in [(1.0, "standard"), (1.5, "zoomed")] {
@@ -5410,7 +5410,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "writes model download and removal focus screenshots; needs Python with Pillow"]
+    #[ignore = "writes model download and removal focus screenshots"]
     fn snapshot_dictation_download_focus() {
         use egui::accesskit::{Action, ActionRequest, Role, TreeId};
         use std::os::windows::fs::OpenOptionsExt;
@@ -6343,7 +6343,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes Dictation cancellation focus screenshots; needs Python with Pillow"]
+    #[ignore = "writes Dictation cancellation focus screenshots"]
     fn snapshot_dictation_cancellation_focus() {
         use egui::accesskit::{Action, ActionRequest, Role, TreeId};
         struct CancelledDictation {
@@ -6873,7 +6873,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes Dictation keyboard focus screenshots; needs Python with Pillow"]
+    #[ignore = "writes Dictation keyboard focus screenshots"]
     fn snapshot_dictation_keyboard_focus() {
         use egui::accesskit::Role;
         for (zoom, size_label) in [(1.0, "standard"), (1.25, "zoomed")] {
@@ -7224,7 +7224,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes Settings keyboard focus screenshots; needs Python with Pillow"]
+    #[ignore = "writes Settings keyboard focus screenshots"]
     fn snapshot_settings_keyboard_focus() {
         use egui::accesskit::Role;
         let size = egui::vec2(700.0, 420.0);

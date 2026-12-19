@@ -136,3 +136,8 @@ strip = true
 [build-dependencies]
 cc = "1"
 winresource = "0.1"
+
+[dev-dependencies]
+loom = "0.7"
+png = "0.18"
+proptest = "1"

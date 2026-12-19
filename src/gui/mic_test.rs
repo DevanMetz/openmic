@@ -972,7 +972,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes mic-test focus screenshots; needs Python with Pillow"]
+    #[ignore = "writes mic-test focus screenshots"]
     fn snapshot_mic_test_keyboard_focus() {
         use egui::accesskit::{Action, ActionRequest, Role, TreeId};
         for (zoom, scale) in [(1.0, "standard"), (1.5, "zoomed")] {
@@ -1778,7 +1778,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes mic test finalization screenshots; needs Python with Pillow"]
+    #[ignore = "writes mic test finalization screenshots"]
     fn snapshot_mic_test_finalization() {
         for (dark, theme) in [(true, "dark"), (false, "light")] {
             let (recorder, finish) = Recorder::delayed_writer_for_test(&[0.25; 480]);
@@ -2142,7 +2142,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes preview-control screenshots; needs Python with Pillow"]
+    #[ignore = "writes preview-control screenshots"]
     fn snapshot_pending_mic_preview() {
         let mut app = App::stopped(Settings::default());
         app.mic_test.raw = Some(Arc::new(vec![0.1; 480]));

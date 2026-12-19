@@ -668,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes settings retry keyboard screenshots; needs Python with Pillow"]
+    #[ignore = "writes settings retry keyboard screenshots"]
     fn snapshot_settings_retry_keyboard() {
         struct Retry {
             app: App,
@@ -1034,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes settings-recovery screenshots; needs Python with Pillow"]
+    #[ignore = "writes settings-recovery screenshots"]
     fn snapshot_settings_recovery() {
         for dark in [true, false] {
             let mut app = failed_app();

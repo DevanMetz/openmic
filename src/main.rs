@@ -9,6 +9,7 @@ mod decode;
 mod default_mic;
 mod denoise;
 mod dictation;
+mod download;
 mod dsp;
 mod engine;
 mod gui;
@@ -245,6 +246,17 @@ fn work_area_size() -> Option<[f32; 2]> {
 #[cfg(not(any(windows, target_os = "linux")))]
 fn work_area_size() -> Option<[f32; 2]> {
     None
+}
+
+#[cfg(test)]
+fn evidence(name: &str, value: serde_json::Value) {
+    if let Some(dir) = std::env::var_os("OPENMIC_EVIDENCE_DIR") {
+        std::fs::write(
+            std::path::Path::new(&dir).join(name),
+            serde_json::to_vec_pretty(&value).unwrap(),
+        )
+        .unwrap();
+    }
 }
 
 #[cfg(test)]

@@ -2781,7 +2781,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes native strip hint screenshots; needs Python with Pillow"]
+    #[ignore = "writes native strip hint screenshots"]
     fn snapshot_native_strip_hints() {
         struct StripPreview(Strip, Meter);
         impl eframe::App for StripPreview {
@@ -2916,7 +2916,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes strip playback screenshots; needs Python with Pillow"]
+    #[ignore = "writes strip playback screenshots"]
     fn snapshot_strip_playback_states() {
         struct StripPreview(Strip, Meter);
         impl eframe::App for StripPreview {

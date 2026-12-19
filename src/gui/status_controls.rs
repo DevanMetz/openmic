@@ -115,7 +115,7 @@ fn main_status_focus_survives_resizing_status_and_page_changes() {
 }
 
 #[test]
-#[ignore = "writes top navigation focus screenshots; needs Python with Pillow"]
+#[ignore = "writes top navigation focus screenshots"]
 fn snapshot_main_status_navigation_keyboard() {
     for (dark, theme) in [(true, "dark"), (false, "light")] {
         let size = egui::vec2(700.0, 420.0) / 1.5;
@@ -153,7 +153,7 @@ fn snapshot_main_status_navigation_keyboard() {
 }
 
 #[test]
-#[ignore = "writes main status keyboard screenshots; needs Python with Pillow"]
+#[ignore = "writes main status keyboard screenshots"]
 fn snapshot_main_status_controls_keyboard() {
     for (zoom, scale) in [(1.0, "100"), (1.25, "125"), (1.5, "150")] {
         let size = egui::vec2(700.0, 420.0) / zoom;

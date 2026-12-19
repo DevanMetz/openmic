@@ -1311,7 +1311,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes release notes keyboard screenshots; needs Python with Pillow"]
+    #[ignore = "writes release notes keyboard screenshots"]
     fn snapshot_release_notes_keyboard() {
         struct Notes {
             app: App,
@@ -2456,7 +2456,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes zoomed update header screenshots; needs Python with Pillow"]
+    #[ignore = "writes zoomed update header screenshots"]
     fn snapshot_zoomed_update_headers() {
         let release = update::Release::sample("v0.11.0");
         for (dark, theme) in [(true, "dark"), (false, "light")] {
@@ -2493,7 +2493,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes keyboard update focus screenshots; needs Python with Pillow"]
+    #[ignore = "writes keyboard update focus screenshots"]
     fn snapshot_update_keyboard_focus() {
         struct UpdateDownload {
             app: App,

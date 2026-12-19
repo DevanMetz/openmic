@@ -129,7 +129,7 @@ Mute silences both voice modes and invalidates queued conversions. **Bypass** sk
 
 In builds with **Download AI Voices**, open **Voice → AI Voice**, turn off **Use AI voice** and click **Download AI Voices**. The installer fetches up to 480 MB from PyPI and Hugging Face on x64 Windows or Linux. It checks the downloads, optimizes the models and installs 16 English voices with local previews. No Python installation is needed. Cancel at any time and click the button again to reuse completed files.
 
-When setup finishes, choose **Voice model** and try **Preview voice**. To shorten the list, turn off **Use AI voice** and uncheck individual voices under **Voice library and external engine → Show in voice list**. This keeps the files on disk. The installer leaves existing references and previews in place. RVC packs remain optional and separate.
+When setup finishes, choose **Voice model** and try **Preview voice**. To shorten the list, turn off **Use AI voice** and uncheck individual voices under **Voice library and external engine → Show in voice list**. This keeps the files on disk. The installer leaves existing references and previews in place. Run **Download AI Voices** again to check runtime libraries, models and optimized graphs. Setup keeps a sibling `.backup-*` copy before replacing a mismatched managed file. If a library is in use, restart OpenMic and run setup before enabling AI Voice. RVC packs remain optional and separate.
 
 #### Manual setup (including v0.21.0)
 

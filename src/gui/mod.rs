@@ -3,6 +3,8 @@
 
 mod clips;
 mod console;
+#[cfg(test)]
+mod driver;
 mod durations;
 mod effects;
 #[cfg(test)]
@@ -3919,7 +3921,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes transcription cancellation screenshots; needs Python with Pillow"]
+    #[ignore = "writes transcription cancellation screenshots"]
     fn snapshot_transcription_cancellation() {
         for (dark, theme) in [(true, "dark"), (false, "light")] {
             let (dictation, _release) = Dictation::delayed_for_test();
@@ -3955,7 +3957,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes dictation finalization screenshots; needs Python with Pillow"]
+    #[ignore = "writes dictation finalization screenshots"]
     fn snapshot_dictation_finalization() {
         for (dark, theme) in [(true, "dark"), (false, "light")] {
             let (recorder, finish) = Recorder::delayed_writer_for_test(&[0.25; 96]);

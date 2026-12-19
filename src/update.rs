@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
-use crate::dictation::{check_download_cancelled, download_agent, read_download_chunk};
+use crate::download::{check_download_cancelled, download_agent, verified_download};
 use crate::logfile;
 
 const LATEST_RELEASE: &str = "https://api.github.com/repos/DevanMetz/openmic/releases/latest";
@@ -507,55 +508,24 @@ fn download(
     let expected = parse_checksum(&fetch(&release.sha_url, "checksum")?)?;
     let signature = fetch(&release.sig_url, "signature")?;
 
-    let partial = dest.with_extension("part");
-    let result = (|| -> Result<()> {
-        check_download_cancelled(cancel)?;
-        let response = agent.get(&release.exe_url).call();
-        check_download_cancelled(cancel)?;
-        let response = response.context("download the update")?;
-        let mut reader = response.into_body().into_reader();
-        let mut out = File::create(&partial).with_context(|| {
-            format!(
-                "save the update beside OpenMic in {}",
-                partial.parent().unwrap_or(dest).display()
-            )
-        })?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 1 << 16];
-        let mut got = 0u64;
-        loop {
-            let n = read_download_chunk(&mut reader, &mut buf, cancel)
-                .context("download the update")?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            out.write_all(&buf[..n]).context("save the update")?;
-            got += n as u64;
-            done.store(got, Ordering::Relaxed);
-        }
-        out.sync_all().context("save the update")?;
-        if got != release.size {
-            bail!("the update download was cut short");
-        }
-        let hash = hasher.finalize();
-        if hash.as_slice() != expected {
-            bail!("the update failed its checksum; nothing was changed");
-        }
-        verify_signature(key, &release.exe_name, &hash, &signature)?;
-        check_download_cancelled(cancel)?;
-        if linux_archive(&release.exe_name) {
-            let bytes = fs::read(&partial).context("read the downloaded update")?;
-            write_linux_binary(&release.exe_name, &bytes, dest)?;
-            let _ = fs::remove_file(&partial);
-        } else {
-            fs::rename(&partial, dest).context("save the update")?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = result {
-        let _ = fs::remove_file(&partial);
-        return Err(e);
+    let digest: String = expected.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = verified_download(
+        agent,
+        dest.parent().context("missing update directory")?,
+        &release.exe_url,
+        release.size,
+        &digest,
+        done,
+        cancel,
+    )?;
+    verify_signature(key, &release.exe_name, &expected, &signature)?;
+    check_download_cancelled(cancel)?;
+    if linux_archive(&release.exe_name) {
+        let bytes = fs::read(tmp.path()).context("read the downloaded update")?;
+        write_linux_binary(&release.exe_name, &bytes, dest)?;
+    } else {
+        tmp.as_file().sync_all().context("save the update")?;
+        tmp.persist(dest).context("save the update")?;
     }
     Ok(())
 }

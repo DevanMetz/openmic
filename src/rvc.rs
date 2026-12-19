@@ -320,6 +320,30 @@ pub struct Stream {
     output: Receiver<Output>,
     state: Arc<State>,
 }
+// Even epochs convert. Odd epochs pass through. Invalidating an in-flight
+// block must advance the generation without undoing a concurrent mode change.
+trait VoiceEpoch {
+    fn change(&self, f: impl FnMut(u64) -> Option<u64>);
+    fn current(&self) -> u64;
+    fn set_pass(&self, pass: bool) {
+        self.change(|e| ((e & 1 != 0) != pass).then(|| e.wrapping_add(1)));
+    }
+    fn invalidate(&self) {
+        self.change(|e| Some(e.wrapping_add(2)));
+    }
+    fn accepts(&self, tag: u64) -> bool {
+        tag & 1 == 0 && self.current() == tag
+    }
+}
+impl VoiceEpoch for AtomicU64 {
+    fn current(&self) -> u64 {
+        self.load(Ordering::Acquire)
+    }
+    fn change(&self, f: impl FnMut(u64) -> Option<u64>) {
+        let _ = self.try_update(Ordering::AcqRel, Ordering::Relaxed, f);
+    }
+}
+
 struct State {
     epoch: AtomicU64, // low bit = pass-through
     shift: AtomicI32,
@@ -362,21 +386,16 @@ impl Stream {
     }
     pub fn update(&self, pass: bool, shift: i32) {
         self.state.shift.store(shift, Ordering::Relaxed);
-        self.state
-            .epoch
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, |e| {
-                ((e & 1 != 0) != pass).then_some(e + 1)
-            })
-            .ok();
+        self.state.epoch.set_pass(pass);
     }
     pub fn invalidate(&self) {
-        self.state.epoch.fetch_add(2, Ordering::AcqRel);
+        self.state.epoch.invalidate();
     }
     pub fn status(&self) -> String {
         self.state.status.lock().clone()
     }
     pub fn process(&self, f: &mut Frame, muted: bool) {
-        let epoch = self.state.epoch.load(Ordering::Acquire);
+        let epoch = self.state.epoch.current();
         if muted {
             f.fill(0.);
             return;
@@ -387,7 +406,7 @@ impl Stream {
         let _ = self.input.try_send((epoch, Instant::now(), *f));
         f.fill(0.);
         while let Ok((tag, out)) = self.output.try_recv() {
-            if epoch == tag {
+            if epoch == tag && self.state.epoch.accepts(tag) {
                 *f = out;
                 break;
             }
@@ -432,12 +451,12 @@ impl State {
         converter.process(&block, 0)?;
         converter.reset();
         block.clear();
-        self.epoch.fetch_add(2, Ordering::AcqRel);
+        self.epoch.invalidate();
         *self.status.lock() = format!("{} ready", model.label);
         let mut current = 0;
         let mut silent_blocks = 0;
         while let Ok((tag, time, frame)) = rx.recv() {
-            if self.epoch.load(Ordering::Acquire) != tag {
+            if !self.epoch.accepts(tag) {
                 continue;
             }
             if current != tag || time.elapsed() > Duration::from_millis(100) {
@@ -472,7 +491,7 @@ impl State {
             let converted = converter.process(&block, self.shift.load(Ordering::Relaxed))?;
             block.clear();
             let ms = now.elapsed().as_millis();
-            if self.epoch.load(Ordering::Acquire) != tag {
+            if !self.epoch.accepts(tag) {
                 continue;
             }
             for &f in converted.as_chunks::<FRAME>().0 {
@@ -498,8 +517,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn pass_through_and_mute_never_replay_queued_voice() {
+    fn test_stream() -> (Stream, Receiver<Input>, Sender<Output>) {
         let (input, rx) = bounded(2);
         let (tx, output) = bounded(3);
         let stream = Stream {
@@ -511,14 +529,120 @@ mod tests {
                 status: Mutex::new(String::new()),
             }),
         };
+        (stream, rx, tx)
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn generated_voice_transitions(actions in proptest::collection::vec(0u8..8, 1..128)) {
+            check_transitions(actions)?;
+        }
+    }
+
+    fn check_transitions(actions: Vec<u8>) -> Result<(), proptest::test_runner::TestCaseError> {
+        let (stream, rx, tx) = test_stream();
+        let mut pending = std::collections::VecDeque::new();
+        let (mut muted, mut pass, mut generation) = (false, false, 0u64);
+        for (i, action) in actions.into_iter().enumerate() {
+            match action {
+                0 => {
+                    muted = !muted;
+                    generation += 2;
+                    stream.invalidate();
+                }
+                1 | 2 => {
+                    let next = action == 1;
+                    generation += u64::from(next != pass);
+                    pass = next;
+                    stream.update(pass, i as i32);
+                }
+                3 => {
+                    generation += 2;
+                    stream.invalidate();
+                }
+                4 | 5 => {
+                    // Simulate late inference, including a result delivered after a mode change.
+                    if let Ok((tag, _, data)) = rx.try_recv() {
+                        let sample = data[0] * 0.5;
+                        if tx.try_send((tag, [sample; FRAME])).is_ok() {
+                            pending.push_back((tag, sample));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let raw = (i + 1) as f32 / 128.;
+            let mut data = [raw; FRAME];
+            let before = rx.len();
+            stream.process(&mut data, muted);
+            let expected = if muted {
+                0.
+            } else if pass {
+                raw
+            } else {
+                let mut sample = 0.;
+                while let Some((tag, value)) = pending.pop_front() {
+                    if tag == generation {
+                        sample = value;
+                        break;
+                    }
+                }
+                sample
+            };
+            proptest::prop_assert_eq!(stream.state.epoch.current(), generation);
+            proptest::prop_assert!(data.iter().all(|v| *v == expected));
+            proptest::prop_assert_eq!(rx.len(), (before + usize::from(!pass && !muted)).min(2));
+            proptest::prop_assert_eq!(tx.len(), pending.len());
+        }
+        Ok(())
+    }
+
+    impl VoiceEpoch for loom::sync::atomic::AtomicU64 {
+        fn current(&self) -> u64 {
+            self.load(Ordering::Acquire)
+        }
+        fn change(&self, f: impl FnMut(u64) -> Option<u64>) {
+            let _ = self.fetch_update(Ordering::AcqRel, Ordering::Relaxed, f);
+        }
+    }
+
+    #[test]
+    fn concurrent_voice_transitions() {
+        use loom::{
+            sync::{Arc, atomic::AtomicU64},
+            thread,
+        };
+        loom::model(|| {
+            let epoch = Arc::new(AtomicU64::new(0));
+            let mode = epoch.clone();
+            let worker = thread::spawn(move || {
+                mode.set_pass(true);
+                assert!(!mode.accepts(0));
+                mode.set_pass(false);
+            });
+            let previous = epoch.current();
+            epoch.invalidate();
+            assert!(!epoch.accepts(previous));
+            worker.join().unwrap();
+            assert_eq!(epoch.current(), 4);
+            assert!(!epoch.accepts(0));
+            assert!(epoch.accepts(4));
+        });
+    }
+
+    #[test]
+    fn pass_through_and_mute_never_replay_queued_voice() {
+        let (stream, rx, tx) = test_stream();
         tx.send((0, [0.7; FRAME])).unwrap();
         stream.update(true, 3);
         let mut data = [0.25; FRAME];
         stream.process(&mut data, false);
         assert_eq!(data, [0.25; FRAME]);
+        let pass_through = data[0];
         assert!(rx.is_empty());
         stream.process(&mut data, true);
         assert_eq!(data, [0.; FRAME]);
+        let muted = data[0];
         stream.update(false, 3);
         data.fill(0.33);
         stream.process(&mut data, false);
@@ -530,6 +654,14 @@ mod tests {
         stream.process(&mut data, false);
         assert_eq!(data, [0.; FRAME]);
         assert_eq!(stream.state.shift.load(Ordering::Relaxed), 3);
+        crate::evidence(
+            "voice-isolation.json",
+            serde_json::json!({
+                "input":0.25,"queued":0.7,"pass_through":pass_through,"muted":muted,
+                "after_resume_tag":tag,"after_invalidate":data[0],
+                "final_epoch":stream.state.epoch.current()
+            }),
+        );
     }
 
     #[test]

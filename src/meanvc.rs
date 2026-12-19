@@ -37,6 +37,9 @@ pub(crate) const VOICES: &[(&str, &str)] = &[
 ];
 
 pub fn models(dir: &Path) -> Vec<rvc::Model> {
+    // Discovery runs on the GUI thread. Leave full digest checks to the
+    // installer, but never advertise an empty model or reference as usable.
+    let populated = |path: &Path| path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
     if ![
         "speaker.onnx",
         "content_160ms.onnx",
@@ -44,7 +47,7 @@ pub fn models(dir: &Path) -> Vec<rvc::Model> {
         "vocoder.onnx",
     ]
     .iter()
-    .all(|p| dir.join(p).is_file())
+    .all(|p| populated(&dir.join(p)))
     {
         return vec![];
     }
@@ -52,7 +55,7 @@ pub fn models(dir: &Path) -> Vec<rvc::Model> {
         .iter()
         .filter_map(|(id, label)| {
             let path = dir.join(format!("{id}.wav"));
-            path.is_file().then(|| rvc::Model {
+            populated(&path).then(|| rvc::Model {
                 natural: true,
                 path,
                 label: (*label).into(),
@@ -438,7 +441,7 @@ mod tests {
             "bm_george.wav",
             "other.wav",
         ] {
-            std::fs::write(dir.join(file), []).unwrap();
+            std::fs::write(dir.join(file), [1]).unwrap();
         }
         let found = models(dir);
         assert_eq!(found.len(), 4);
@@ -447,7 +450,11 @@ mod tests {
         assert_eq!(found[2].label, "Michael · US English · Male");
         assert_eq!(found[3].label, "George · UK English · Male");
         std::fs::write(dir.join("af_heart.wav"), []).unwrap();
+        assert_eq!(models(dir), found);
+        std::fs::write(dir.join("af_heart.wav"), [1]).unwrap();
         assert_eq!(models(dir)[0].path, dir.join("af_heart.wav"));
+        std::fs::write(dir.join("speaker.onnx"), []).unwrap();
+        assert!(models(dir).is_empty());
     }
 
     #[test]
