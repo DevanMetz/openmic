@@ -22,6 +22,9 @@ VOICE = [
     "rvc::tests::concurrent_voice_transitions",
 ]
 BOARD = [
+    "dsp::tests::looping_trim_wraps_without_gaps_and_stops_at_the_next_end_when_disabled",
+    "gui::clips::tests::edit_loop_toggles_the_pad_and_hotkey_without_stopping_other_sounds",
+    "gui::clips::tests::trim_menu_tab_navigation_reaches_only_named_usable_controls",
     "gui::clips::tests::first_number_entry_preserves_typing_caret_movement_and_selection",
     "gui::clips::tests::keyboard_navigation_reveals_playback_controls_below_a_long_board",
     "gui::sound_tab::tests::soundboard_controls_fit_and_keep_focus_when_text_size_changes",
@@ -109,7 +112,7 @@ def verify(feature, online):
                 run(*cargo, "--ignored", "--exact", FOCUS, expected=[FOCUS])
                 check_files([f"board-playback-{control}-{theme}.png"
                              for control in ("stop", "slider", "number", "hear", "monitor-slider", "monitor-number", "overlap")
-                             for theme in ("dark", "light")] + ["soundboard-focus.json"])
+                             for theme in ("dark", "light")] + ["soundboard-focus.json", "soundboard-loop.png"])
             if online:
                 env["OPENMIC_TEST_VOICE_ROOT"] = str(Path(work) / "online")
                 run(*cargo, "--ignored", "--exact", ONLINE, expected=[ONLINE])

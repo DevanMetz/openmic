@@ -195,6 +195,8 @@ pub struct Pad {
     pub start: f32,
     /// ...and where it stops (the clip's end when `None`).
     pub end: Option<f32>,
+    /// Repeat the selected range until the pad is stopped.
+    pub looping: bool,
     /// Shown on the collapsed strip.
     pub starred: bool,
     pub color: PadColor,
@@ -209,6 +211,7 @@ impl Pad {
             hotkey: None,
             start: 0.0,
             end: None,
+            looping: false,
             starred: false,
             color: PadColor::default(),
         }
@@ -248,6 +251,8 @@ enum PadRepr {
         #[serde(default)]
         end: Option<f32>,
         #[serde(default)]
+        looping: bool,
+        #[serde(default)]
         starred: bool,
         #[serde(default)]
         color: PadColor,
@@ -269,6 +274,7 @@ impl From<PadRepr> for Pad {
                 hotkey,
                 start,
                 end,
+                looping,
                 starred,
                 color,
             } => Pad {
@@ -278,6 +284,7 @@ impl From<PadRepr> for Pad {
                 hotkey,
                 start,
                 end,
+                looping,
                 starred,
                 color,
             },
@@ -1065,6 +1072,8 @@ mod tests {
         assert_eq!(settings.sounds[1].volume, 0.5);
         assert_eq!(settings.sounds[1].hotkey.as_deref(), Some("Ctrl+Alt+1"));
         assert_eq!(settings.sounds[1].display_name(), "drum");
+        assert!(settings.sounds.iter().all(|pad| !pad.looping));
+        settings.sounds[1].looping = true;
         settings.sounds[1].name = Some("Drum roll".into());
 
         let saved = serde_json::to_string(&settings).unwrap();

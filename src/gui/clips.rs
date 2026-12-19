@@ -276,7 +276,7 @@ impl App {
         self.prune_clip_loads();
     }
 
-    /// Card and strip clicks cancel a pending load, or pause/resume playback.
+    /// Cancel a pending load, stop a loop or pause/resume a one-shot.
     pub(super) fn toggle_clip(&mut self, index: usize, ctx: &egui::Context) {
         let Some(pad) = self.settings.sounds.get(index).cloned() else {
             return;
@@ -284,6 +284,10 @@ impl App {
         if self.clip_loading(&pad.path) {
             self.cancel_pad_playback(&pad.path);
             self.sound_status = (format!("Cancelled · {}", pad.display_name()), MUTED);
+            return;
+        }
+        if pad.looping && self.playing.contains(&clip_key(&pad.path)) {
+            self.stop_pad(&pad.path);
             return;
         }
         let paused = self.engine.as_ref().and_then(|engine| {
@@ -332,8 +336,9 @@ impl App {
 
     fn play_decoded_clip(&mut self, pad: &Pad, samples: &Arc<Vec<f32>>) {
         let Some(engine) = &self.engine else { return };
-        let clip = Clip::new(clip_key(&pad.path), Arc::clone(samples), pad.volume)
+        let mut clip = Clip::new(clip_key(&pad.path), Arc::clone(samples), pad.volume)
             .with_trim(pad.start, pad.end);
+        clip.looping = pad.looping;
         if clip.samples().is_empty() {
             self.sound_status = (
                 format!(

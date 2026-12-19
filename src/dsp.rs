@@ -278,6 +278,7 @@ pub struct Clip {
     /// Position within the selected range, including while paused.
     pub pos: usize,
     pub paused: bool,
+    pub looping: bool,
     /// The pad's own volume, on top of the soundboard volume.
     pub gain: f32,
 }
@@ -291,6 +292,7 @@ impl Clip {
             range: 0..end,
             pos: 0,
             paused: false,
+            looping: false,
             gain,
         }
     }
@@ -395,6 +397,12 @@ impl Mixer {
         self.voices.retain(|v| v.key != key);
     }
 
+    pub fn set_looping(&mut self, key: u64, looping: bool) {
+        if let Some(voice) = self.voices.iter_mut().find(|v| v.key == key) {
+            voice.looping = looping;
+        }
+    }
+
     /// Change a playing pad's volume.
     pub fn set_gain(&mut self, key: u64, gain: f32) {
         for voice in self.voices.iter_mut().filter(|v| v.key == key) {
@@ -420,19 +428,28 @@ impl Mixer {
             return;
         }
         for clip in self.voices.iter_mut().filter(|v| !v.paused) {
-            let end = (clip.pos + frame.len()).min(clip.samples().len());
             let g = gain * clip.gain;
-            let samples = &clip.samples()[clip.pos..end];
-            for (s, src) in frame.iter_mut().zip(samples) {
-                *s += src * g;
-            }
-            if let Some(monitor) = monitor.as_deref_mut() {
-                let local_gain = g * clip_monitor_gain;
-                for (s, src) in monitor.iter_mut().zip(samples) {
-                    *s += src * local_gain;
+            let mut offset = 0;
+            // A trim can end anywhere in the output buffer, even multiple times.
+            let len = clip.samples().len();
+            while offset < frame.len() && clip.pos < len {
+                let count = (len - clip.pos).min(frame.len() - offset);
+                let samples = &clip.samples()[clip.pos..clip.pos + count];
+                for (s, src) in frame[offset..].iter_mut().zip(samples) {
+                    *s += src * g;
+                }
+                if let Some(local) = monitor.as_deref_mut().and_then(|m| m.get_mut(offset..)) {
+                    let local_gain = g * clip_monitor_gain;
+                    for (s, src) in local.iter_mut().zip(samples) {
+                        *s += src * local_gain;
+                    }
+                }
+                clip.pos += count;
+                offset += count;
+                if clip.looping && clip.pos == len {
+                    clip.pos = 0;
                 }
             }
-            clip.pos = end;
         }
         for s in frame {
             *s = s.clamp(-1.0, 1.0);
@@ -634,6 +651,32 @@ mod tests {
     }
 
     // Ported from test_soundboard.py mixing section.
+    #[test]
+    fn looping_trim_wraps_without_gaps_and_stops_at_the_next_end_when_disabled() {
+        let mut mixer = Mixer::default();
+        let mut clip = Clip::new(7, vec![0.9, 0.25, -0.5, 0.9].into(), 1.)
+            .with_trim(1. / SR as f32, Some(3. / SR as f32));
+        clip.looping = true;
+        mixer.play(clip, false);
+        let mut main = [0.; 5];
+        let mut headphones = [0.; 5];
+        mixer.mix_with_monitor(&mut main, Some(&mut headphones), 1., 0.5);
+        assert_eq!(main, [0.25, -0.5, 0.25, -0.5, 0.25]);
+        assert_eq!(headphones, main.map(|x| x * 0.5));
+        assert_eq!(mixer.progress()[0].fraction, 0.5);
+        let mut next = Mixer::default();
+        next.resume(mixer.take_remaining());
+        let mut boundary = [0.; 3];
+        next.mix(&mut boundary, 1.);
+        assert_eq!(boundary, [-0.5, 0.25, -0.5]);
+        assert_eq!(next.progress()[0].fraction, 0.);
+        next.set_looping(7, false);
+        let mut tail = [0.; 3];
+        next.mix(&mut tail, 1.);
+        assert_eq!(tail, [0.25, -0.5, 0.]);
+        assert!(next.progress().is_empty());
+    }
+
     #[test]
     fn mixer_plays_completes_and_outlives_mic_mute() {
         let mut mixer = Mixer::default();

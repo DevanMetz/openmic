@@ -71,6 +71,7 @@ pub(super) struct StripPad {
     pub color: config::PadColor,
     pub playing: bool,
     pub paused: bool,
+    pub looping: bool,
     pub loading: bool,
     pub error: Option<String>,
 }
@@ -222,6 +223,7 @@ impl App {
                         index: i,
                         name: pad.display_name(),
                         playing: self.playing.contains(&key),
+                        looping: pad.looping,
                         paused: self.pad_progress.get(&key).is_some_and(|clip| clip.paused),
                         loading: self.clip_loading(&pad.path),
                         error: self.clip_errors.get(&pad.path).cloned(),
@@ -898,6 +900,8 @@ fn pad_button(
     }
     let (action, hint) = if pad.loading {
         ("Cancel loading", "Loading… Click to cancel")
+    } else if pad.playing && pad.looping {
+        ("Stop loop", "Looping. Click to stop")
     } else if pad.playing {
         ("Pause", "Playing. Click to pause")
     } else if pad.paused {
@@ -1021,6 +1025,7 @@ mod tests {
                     index: i,
                     name: n.to_string(),
                     playing: false,
+                    looping: false,
                     paused: false,
                     loading: false,
                     error: None,

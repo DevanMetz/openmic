@@ -1079,6 +1079,91 @@ fn edit_button_opens_volume_and_trim_for_the_selected_clip() {
 }
 
 #[test]
+fn edit_loop_toggles_the_pad_and_hotkey_without_stopping_other_sounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = wav(dir.path(), "Rain.wav");
+    let other = wav(dir.path(), "Wind.wav");
+    let mut app = app_with(&[path.clone(), other.clone()]);
+    for file in [&path, &other] {
+        app.cache_clip(
+            file.clone(),
+            CachedClip::read(file, &AtomicBool::new(false)).unwrap(),
+        );
+    }
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    app.settings.overlap_clips = true;
+    app.settings.sounds[0].starred = true;
+    let press = |app: &mut App, pos| {
+        for pressed in [true, false] {
+            draw_board(app, &ctx, click(pos, egui::PointerButton::Primary, pressed));
+        }
+        for _ in 0..4 {
+            draw_board(app, &ctx, vec![]);
+        }
+    };
+    let edit = text_rect(&draw_board(&mut app, &ctx, vec![]), "Edit").center();
+    press(&mut app, edit);
+    let check = text_rect(&draw_board(&mut app, &ctx, vec![]), "Loop").center();
+    press(&mut app, check);
+    assert!(app.settings.sounds[0].looping && !app.settings.sounds[1].looping);
+    assert!(app.dirty_since.is_some());
+    let tree = draw_board(&mut app, &ctx, vec![])
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.role() == egui::accesskit::Role::CheckBox
+                && node.label() == Some("Loop")
+                && node.toggled() == Some(egui::accesskit::Toggled::True))
+    );
+    if std::env::var_os("OPENMIC_EVIDENCE_DIR").is_some() {
+        let events = vec![
+            vec![],
+            click(edit, egui::PointerButton::Primary, true),
+            click(edit, egui::PointerButton::Primary, false),
+        ];
+        super::super::snapshot::snapshot_with_events(
+            &mut app,
+            "soundboard-loop",
+            egui::vec2(700., 720.),
+            1.,
+            true,
+            events,
+        );
+    }
+    egui::Popup::close_all(&ctx);
+    app.play_clip(1, &ctx);
+    let rain = pad_icon_position(&mut app, &ctx, "Rain");
+    press(&mut app, rain);
+    let tree = draw_board(&mut app, &ctx, vec![])
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Stop loop Rain"))
+    );
+    let engine = app.engine.as_ref().unwrap();
+    let voices = engine.take_clips();
+    assert_eq!(voices.len(), 2);
+    assert!(voices.iter().any(|v| v.key == clip_key(&path) && v.looping));
+    engine.resume_clips(voices);
+    press(&mut app, rain);
+    assert_eq!(app.playing, [clip_key(&other)]);
+    assert!(!app.pad_progress.contains_key(&clip_key(&path)));
+    let hotkey = super::super::Command::PlayPad(path.clone());
+    app.run_command(&ctx, hotkey.clone());
+    assert!(app.playing.contains(&clip_key(&path)));
+    app.run_command(&ctx, hotkey);
+    assert_eq!(app.playing, [clip_key(&other)]);
+    assert_eq!(app.engine.as_ref().unwrap().take_clips().len(), 1);
+}
+
+#[test]
 fn trim_preview_reports_an_unavailable_monitor_without_triggering_the_pad() {
     let dir = tempfile::tempdir().unwrap();
     let path = wav(dir.path(), "preview.wav");
@@ -6222,7 +6307,7 @@ fn trim_menu_tab_navigation_reaches_only_named_usable_controls() {
         if !long {
             expected.extend(["Preview locally", "Export Sound…"]);
         }
-        expected.push("Remove from soundboard");
+        expected.extend(["Loop", "Remove from soundboard"]);
         assert_eq!(visited, expected);
         for &expected in stops.iter().rev().skip(1) {
             draw_board_size(

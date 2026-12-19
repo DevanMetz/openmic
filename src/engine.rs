@@ -839,6 +839,10 @@ impl Engine {
         self.mixer.lock().stop_key(key);
     }
 
+    pub fn set_sound_looping(&self, key: u64, looping: bool) {
+        self.mixer.lock().set_looping(key, looping);
+    }
+
     pub fn set_sound_gain(&self, key: u64, gain: f32) {
         self.mixer.lock().set_gain(key, gain);
     }

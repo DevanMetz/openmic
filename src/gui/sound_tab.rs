@@ -1425,6 +1425,7 @@ impl App {
             egui::UiBuilder::new().id(ui.make_persistent_id("pad-trim")),
             |ui| self.trim_editor(ui, index),
         );
+        self.draw_pad_loop(ui, index);
         ui.separator();
         let remove_button = menu_control(ui, "remove", egui::Button::new("Remove from soundboard"));
         if remove_button.clicked() {
@@ -1434,6 +1435,19 @@ impl App {
                 });
             *remove = Some((index, keyboard));
             ui.close();
+        }
+    }
+
+    fn draw_pad_loop(&mut self, ui: &mut egui::Ui, index: usize) {
+        let pad = &mut self.settings.sounds[index];
+        if menu_control(ui, "loop", egui::Checkbox::new(&mut pad.looping, "Loop"))
+            .on_hover_text("Repeat the selected audio until you press the pad or its hotkey again.")
+            .changed()
+        {
+            if let Some(engine) = &self.engine {
+                engine.set_sound_looping(clip_key(&pad.path), pad.looping);
+            }
+            self.touch();
         }
     }
 
@@ -2268,7 +2282,12 @@ impl App {
                                                 focus_soundboard_control(ui.ctx(),egui::Id::new("soundboard-search"));
                                             }
                                         } else if play.clicked() {
+                                            let stopping_loop = pad.looping && state.playing;
                                             self.toggle_clip(i, ui.ctx());
+                                            if stopping_loop && play.has_focus() && self.pad_view == PadView::Active {
+                                                widgets::finish_keyboard_activation(ui.ctx());
+                                                focus_soundboard_control(ui.ctx(), egui::Id::new("soundboard-search"));
+                                            }
                                         }
                                         if remove.clicked() {
                                             let keyboard = remove.has_focus()
@@ -2318,6 +2337,7 @@ impl App {
                                                             self.set_pad_volume(i, volume);
                                                         }
                                                     });
+                                                    self.draw_pad_loop(ui, i);
                                                     ui.weak(
                                                         "Drag the markers to keep part of the clip. Volume above 100% may distort.",
                                                     );
@@ -2637,6 +2657,8 @@ fn clip_pad(
     let failed = state.error.is_some() && !state.loading && !playing && !paused;
     let action = if state.loading {
         "Cancel loading"
+    } else if playing && pad.looping {
+        "Stop loop"
     } else if playing {
         "Pause"
     } else if paused {
@@ -2897,7 +2919,7 @@ fn clip_pad(
     let accent_line =
         egui::Rect::from_min_size(rect.min + egui::vec2(10., 5.), egui::vec2(30. + extra, 2.5));
     painter.rect_filled(accent_line, 2., tint);
-    if state.loading {
+    if state.loading || (playing && pad.looping) {
         painter.rect_filled(
             egui::Rect::from_center_size(center, egui::vec2(8.5, 8.5)),
             1.5,
@@ -2963,6 +2985,11 @@ fn clip_pad(
             },
         );
     }
+    let format = if pad.looping {
+        format!("Loop · {format}")
+    } else {
+        format
+    };
     let format = match state.length {
         Some(length) => format!("{format} · {}", clock_seconds(length)),
         None => format,
@@ -2974,7 +3001,9 @@ fn clip_pad(
     } else if drop_here {
         ("Move here".to_owned(), AMBER)
     } else if playing || paused {
-        let (label, color) = if playing {
+        let (label, color) = if playing && pad.looping {
+            ("Looping", GREEN)
+        } else if playing {
             ("Playing", GREEN)
         } else {
             ("Paused", AMBER)
@@ -3128,7 +3157,7 @@ fn clip_pad(
         egui::FontId::proportional(11.0),
         edit_visuals.text_color(),
     );
-    let edit_response = edit_response.on_hover_text("Edit volume, trim, color and hotkey");
+    let edit_response = edit_response.on_hover_text("Edit volume, loop, trim, color and hotkey");
     let star_response = star_response.on_hover_text(if state.starred {
         "Remove this pad from the strip"
     } else {

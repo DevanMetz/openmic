@@ -955,7 +955,11 @@ impl App {
             Command::StopClips => self.stop_clips(),
             Command::PlayPad(path) => {
                 if let Some(index) = self.settings.sounds.iter().position(|p| p.path == path) {
-                    self.play_clip(index, ctx);
+                    if self.settings.sounds[index].looping {
+                        self.toggle_clip(index, ctx);
+                    } else {
+                        self.play_clip(index, ctx);
+                    }
                 }
             }
             Command::Dictate => {
