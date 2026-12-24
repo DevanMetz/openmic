@@ -39,7 +39,7 @@ pub fn duration(path: &Path) -> Option<f32> {
         track.codec_params.n_frames?,
         track.codec_params.sample_rate?,
     );
-    (rate > 0).then(|| frames as f32 / rate as f32)
+    (rate > 0).then_some(frames as f32 / rate as f32)
 }
 
 pub(crate) const MAX_CACHED_SAMPLES: usize = crate::dsp::SR as usize * 600;
