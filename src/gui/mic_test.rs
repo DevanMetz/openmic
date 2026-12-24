@@ -91,6 +91,7 @@ impl App {
             monitor_gain: 1.0,
             sound_gain: 1.0,
             clip_monitor_gain: 1.0,
+            duck_clips: false,
             ..self.params()
         }
     }

@@ -206,7 +206,7 @@ fn unpack<R: Read + std::io::Seek>(
     tmp.persist_noclobber(path)?;
     Ok(())
 }
-fn samples(dir: &Path, p: &Progress) -> Result<()> {
+pub(crate) fn samples(dir: &Path, p: &Progress) -> Result<()> {
     fs::create_dir_all(dir.join("previews"))?;
     let mut pack = zip::ZipArchive::new(Cursor::new(
         include_bytes!("../assets/english-voices.zip").as_slice(),

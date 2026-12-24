@@ -23,7 +23,7 @@ use egui::accesskit::{Node, Role};
 
 // Unique values distinguish the two slider/number pairs in the accessibility tree.
 pub(super) const MONITOR_GAIN: f32 = 0.42731;
-pub(super) const PLAYBACK: [(Role, &str); 7] = [
+pub(super) const PLAYBACK: [(Role, &str); 8] = [
     (Role::Button, "Stop clips"),
     (Role::Slider, "volume"),
     (Role::SpinButton, "volume"),
@@ -31,6 +31,7 @@ pub(super) const PLAYBACK: [(Role, &str); 7] = [
     (Role::Slider, "monitor volume"),
     (Role::SpinButton, "monitor volume"),
     (Role::CheckBox, "Let clips overlap"),
+    (Role::CheckBox, "Lower clips while I talk"),
 ];
 
 pub(super) fn matches(node: &Node, role: Role, label: &str) -> bool {
@@ -51,7 +52,8 @@ pub(super) fn control_name(role: Role, label: &str) -> &'static str {
         (Role::Slider, _) => "monitor-slider",
         (Role::SpinButton, _) => "monitor-number",
         (Role::CheckBox, "Hear soundboard") => "hear",
-        (Role::CheckBox, _) => "overlap",
+        (Role::CheckBox, "Let clips overlap") => "overlap",
+        (Role::CheckBox, _) => "duck",
         _ => unreachable!(),
     }
 }

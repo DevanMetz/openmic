@@ -33,6 +33,8 @@ pub struct Params {
     pub monitor_gain: f32,
     pub sound_gain: f32,
     pub clip_monitor_gain: f32,
+    /// Lower clips while the microphone picks up speech.
+    pub duck_clips: bool,
     pub gate_enabled: bool,
     pub gate_threshold_db: f32,
     pub highpass: bool,
@@ -56,6 +58,7 @@ impl Default for Params {
             monitor_gain: 1.0,
             sound_gain: 1.0,
             clip_monitor_gain: 1.0,
+            duck_clips: false,
             gate_enabled: false,
             gate_threshold_db: -50.0,
             highpass: true,
@@ -264,6 +267,67 @@ impl VoiceGate {
     }
 }
 
+/// Clip gain while the user talks (-12 dB).
+pub const DUCKED_GAIN: f32 = 0.25;
+/// Stay lowered through pauses between words and short sentences.
+pub const DUCK_HOLD_FRAMES: u32 = 50; // 500 ms
+/// Converted speech leaves about half a second after it was detected.
+pub const DUCK_HOLD_FRAMES_AI: u32 = 100; // 1 s
+/// Full-range fade times: down before the first word ends, back up gently.
+const DUCK_ATTACK_FRAMES: f32 = 8.0; // 80 ms
+const DUCK_RELEASE_FRAMES: f32 = 50.0; // 500 ms
+
+/// Clip gain across one frame, faded linearly so ducking never clicks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fade {
+    pub from: f32,
+    pub to: f32,
+}
+
+impl Fade {
+    #[cfg(test)]
+    pub const NONE: Self = Self { from: 1.0, to: 1.0 };
+
+    fn at(self, i: usize, len: usize) -> f32 {
+        self.from + (self.to - self.from) * i as f32 / len as f32
+    }
+}
+
+/// Lowers the soundboard while the user talks.
+pub struct Ducker {
+    gain: f32,
+    hold: u32,
+}
+
+impl Default for Ducker {
+    fn default() -> Self {
+        Self { gain: 1.0, hold: 0 }
+    }
+}
+
+impl Ducker {
+    /// Advance one frame. `talking` restarts the hold; with `enabled` off the
+    /// clips fade back to full volume without waiting for it.
+    pub fn next(&mut self, enabled: bool, talking: bool, hold_frames: u32) -> Fade {
+        self.hold = match (enabled, talking) {
+            (false, _) => 0,
+            (true, true) => hold_frames,
+            (true, false) => self.hold.saturating_sub(1),
+        };
+        let from = self.gain;
+        let range = 1.0 - DUCKED_GAIN;
+        self.gain = if self.hold > 0 {
+            (from - range / DUCK_ATTACK_FRAMES).max(DUCKED_GAIN)
+        } else {
+            (from + range / DUCK_RELEASE_FRAMES).min(1.0)
+        };
+        Fade {
+            from,
+            to: self.gain,
+        }
+    }
+}
+
 /// Most clips that can sound at once; the oldest is cut to make room.
 pub const MAX_VOICES: usize = 16;
 
@@ -413,7 +477,7 @@ impl Mixer {
     /// Mix the playing clips into `frame` in place, advancing/completing playback.
     #[cfg(test)]
     pub fn mix(&mut self, frame: &mut [f32], gain: f32) {
-        self.mix_with_monitor(frame, None, gain, 1.0);
+        self.mix_with_monitor(frame, None, gain, 1.0, Fade::NONE);
     }
 
     /// Advance clips once while optionally adding them to a separate monitor mix.
@@ -423,10 +487,12 @@ impl Mixer {
         mut monitor: Option<&mut [f32]>,
         gain: f32,
         clip_monitor_gain: f32,
+        duck: Fade,
     ) {
         if self.voices.is_empty() {
             return;
         }
+        let frame_len = frame.len();
         for clip in self.voices.iter_mut().filter(|v| !v.paused) {
             let g = gain * clip.gain;
             let mut offset = 0;
@@ -435,13 +501,13 @@ impl Mixer {
             while offset < frame.len() && clip.pos < len {
                 let count = (len - clip.pos).min(frame.len() - offset);
                 let samples = &clip.samples()[clip.pos..clip.pos + count];
-                for (s, src) in frame[offset..].iter_mut().zip(samples) {
-                    *s += src * g;
+                for (i, (s, src)) in (offset..).zip(frame[offset..].iter_mut().zip(samples)) {
+                    *s += src * g * duck.at(i, frame_len);
                 }
                 if let Some(local) = monitor.as_deref_mut().and_then(|m| m.get_mut(offset..)) {
                     let local_gain = g * clip_monitor_gain;
-                    for (s, src) in local.iter_mut().zip(samples) {
-                        *s += src * local_gain;
+                    for (i, (s, src)) in (offset..).zip(local.iter_mut().zip(samples)) {
+                        *s += src * local_gain * duck.at(i, frame_len);
                     }
                 }
                 clip.pos += count;
@@ -626,7 +692,7 @@ mod tests {
         for (level, expected) in [(1., 0.375), (0.25, 0.1875), (0., 0.125)] {
             let mut output = [0.125; 2];
             let mut headphones = output;
-            mixer.mix_with_monitor(&mut output, Some(&mut headphones), 0.5, level);
+            mixer.mix_with_monitor(&mut output, Some(&mut headphones), 0.5, level, Fade::NONE);
             assert_eq!(output, [0.375; 2]);
             assert_eq!(headphones, [expected; 2]);
         }
@@ -639,12 +705,12 @@ mod tests {
         mixer.play(clip(1, vec![0.4; 4]), false);
         let mut output = [0.2; 2];
         let mut monitor = [0.0; 2];
-        mixer.mix_with_monitor(&mut output, Some(&mut monitor), 0.5, 1.0);
+        mixer.mix_with_monitor(&mut output, Some(&mut monitor), 0.5, 1.0, Fade::NONE);
         assert_eq!(output, [0.4; 2]);
         assert_eq!(monitor, [0.2; 2]);
         let mut output = [0.2; 2];
         let mut voice_monitor = [0.2; 2];
-        mixer.mix_with_monitor(&mut output, Some(&mut voice_monitor), 0.5, 1.0);
+        mixer.mix_with_monitor(&mut output, Some(&mut voice_monitor), 0.5, 1.0, Fade::NONE);
         assert_eq!(output, [0.4; 2]);
         assert_eq!(voice_monitor, [0.4; 2]);
         assert!(mixer.playing_keys().is_empty());
@@ -660,7 +726,7 @@ mod tests {
         mixer.play(clip, false);
         let mut main = [0.; 5];
         let mut headphones = [0.; 5];
-        mixer.mix_with_monitor(&mut main, Some(&mut headphones), 1., 0.5);
+        mixer.mix_with_monitor(&mut main, Some(&mut headphones), 1., 0.5, Fade::NONE);
         assert_eq!(main, [0.25, -0.5, 0.25, -0.5, 0.25]);
         assert_eq!(headphones, main.map(|x| x * 0.5));
         assert_eq!(mixer.progress()[0].fraction, 0.5);
@@ -675,6 +741,48 @@ mod tests {
         next.mix(&mut tail, 1.);
         assert_eq!(tail, [0.25, -0.5, 0.]);
         assert!(next.progress().is_empty());
+    }
+
+    #[test]
+    fn ducking_fades_clips_under_speech_holds_through_pauses_and_recovers() {
+        let mut ducker = Ducker::default();
+        let mut mixer = Mixer::default();
+        let mut tone = Clip::new(9, vec![0.8; 7].into(), 1.0);
+        tone.looping = true;
+        mixer.play(tone, false);
+        let mut last = 0.8;
+        let mut frame = |fade: Fade| {
+            let mut main = [0.0; FRAME];
+            let mut headphones = [0.0; FRAME];
+            mixer.mix_with_monitor(&mut main, Some(&mut headphones), 1.0, 0.5, fade);
+            for (s, local) in main.iter().zip(&headphones) {
+                assert!((s - last).abs() < 1e-3, "fades never click: {last} to {s}");
+                assert!((local - s * 0.5).abs() < 1e-6);
+                last = *s;
+            }
+            last
+        };
+        // Off or silent: untouched.
+        assert_eq!(frame(ducker.next(false, true, 50)), 0.8);
+        assert_eq!(frame(ducker.next(true, false, 50)), 0.8);
+        for _ in 0..9 {
+            frame(ducker.next(true, true, 50));
+        }
+        assert!((frame(ducker.next(true, true, 50)) - 0.2).abs() < 1e-6);
+        // A pause shorter than the hold stays lowered.
+        for _ in 0..49 {
+            assert!((frame(ducker.next(true, false, 50)) - 0.2).abs() < 1e-6);
+        }
+        for _ in 0..60 {
+            frame(ducker.next(true, false, 50));
+        }
+        assert_eq!(frame(ducker.next(true, false, 50)), 0.8);
+        // Turning it off mid-sentence recovers without waiting for the hold.
+        for _ in 0..10 {
+            frame(ducker.next(true, true, 100));
+        }
+        let lowered = frame(ducker.next(true, true, 100));
+        assert!(frame(ducker.next(false, true, 100)) > lowered);
     }
 
     #[test]

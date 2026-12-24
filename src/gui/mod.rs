@@ -502,6 +502,7 @@ impl App {
             monitor_gain: s.monitor_volume.clamp(0.0, 1.0),
             sound_gain: s.sound_volume.clamp(0.0, 1.0),
             clip_monitor_gain: s.clip_monitor_volume.clamp(0., 1.),
+            duck_clips: s.duck_clips,
             gate_enabled: s.gate,
             gate_threshold_db: s.gate_threshold_db.clamp(
                 *dsp::GATE_THRESHOLD_RANGE.start(),

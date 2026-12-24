@@ -2049,7 +2049,7 @@ impl App {
                             })
                             .inner;
                         ui.add_space(4.0);
-                        let (volume,hear_clips,local_volume,overlap) = ui
+                        let (volume,hear_clips,local_volume,overlap,duck) = ui
                             .horizontal_wrapped(|ui| {
                                 ui.spacing_mut().slider_width = (ui.available_width()*0.21).clamp(90.,240.);
                                 let label = ui.label("Clip volume");
@@ -2083,10 +2083,18 @@ impl App {
                                 if overlap.changed() {
                                     self.touch();
                                 }
-                                (response,hear_clips,local_volume,overlap)
+                                let duck = ui
+                                    .checkbox(&mut self.settings.duck_clips, "Lower clips while I talk")
+                                    .on_hover_text(
+                                        "Turn clips down to a quarter of their volume while your microphone picks up speech, then bring them back. Applies to your output and headphones.",
+                                    );
+                                if duck.changed() {
+                                    self.apply_live();
+                                }
+                                (response,hear_clips,local_volume,overlap,duck)
                             })
                             .inner;
-                        for response in [&stop, &volume, &hear_clips, &local_volume, &overlap] {
+                        for response in [&stop, &volume, &hear_clips, &local_volume, &overlap, &duck] {
                             if reflowed
                                 && response.has_focus()
                                 && ui.input(|input| {

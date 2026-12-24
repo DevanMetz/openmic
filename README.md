@@ -2,7 +2,7 @@
 
 OpenMic cleans your microphone, applies voice effects and mixes soundboard clips into a virtual mic for Discord, OBS and other apps. Audio processing runs locally on Windows and Linux.
 
-**[Download v0.23.0](https://github.com/DevanMetz/openmic/releases/tag/v0.23.0)** · [User guide](docs/guide.md) · [Build from source](CONTRIBUTING.md) · [MIT license](LICENSE)
+**[Download v0.24.0](https://github.com/DevanMetz/openmic/releases/tag/v0.24.0)** · [User guide](docs/guide.md) · [Build from source](CONTRIBUTING.md) · [MIT license](LICENSE)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/v0.20.0/voice-light.png">
@@ -22,12 +22,12 @@ OpenMic cleans your microphone, applies voice effects and mixes soundboard clips
 
 ## Quick start
 
-1. On **Windows**, install [VB-CABLE](https://vb-audio.com/Cable/) and run the [x64 executable](https://github.com/DevanMetz/openmic/releases/download/v0.23.0/openmic-v0.23.0-windows-x64.exe). On **Linux**, extract the [x86-64 archive](https://github.com/DevanMetz/openmic/releases/download/v0.23.0/openmic-v0.23.0-linux-x86_64.tar.gz) and run `./openmic` with [PulseAudio or PipeWire and pactl](docs/guide.md#linux).
+1. On **Windows**, install [VB-CABLE](https://vb-audio.com/Cable/) and run the [x64 executable](https://github.com/DevanMetz/openmic/releases/download/v0.24.0/openmic-v0.24.0-windows-x64.exe). On **Linux**, extract the [x86-64 archive](https://github.com/DevanMetz/openmic/releases/download/v0.24.0/openmic-v0.24.0-linux-x86_64.tar.gz) and run `./openmic` with [PulseAudio or PipeWire and pactl](docs/guide.md#linux).
 2. In **Voice**, select your microphone and click **Start**.
 3. In your chat app, select **CABLE Output** on Windows or **OpenMic Microphone** on Linux.
 
-## New in v0.23.0
+## New in v0.24.0
 
-On the Soundboard, choose **Edit → Loop** to repeat a sound. Press the pad or its hotkey again to stop it.
+On the Soundboard, check **Lower clips while I talk** to dip clips under your voice and bring them back when you pause. Pair it with **Edit → Loop** for background music.
 
 Choose **Voice → AI Voice → [Download AI Voices](docs/guide.md#local-voice-files)** to install 16 English voices and previews. Setup downloads up to 480 MB. Voice conversion runs locally.

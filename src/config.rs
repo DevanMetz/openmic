@@ -48,6 +48,8 @@ pub struct Settings {
     pub sounds: Vec<Pad>,
     /// Let pads play over each other instead of replacing the current clip.
     pub overlap_clips: bool,
+    /// Lower the soundboard while the microphone picks up speech.
+    pub duck_clips: bool,
     pub large_pads: bool,
     pub start_with_windows: bool,
     pub auto_start: bool,
@@ -123,6 +125,7 @@ impl Default for Settings {
             sound_volume: 0.8,
             sounds: Vec::new(),
             overlap_clips: false,
+            duck_clips: false,
             large_pads: false,
             start_with_windows: false,
             auto_start: true,

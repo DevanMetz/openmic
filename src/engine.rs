@@ -16,7 +16,10 @@ use crossbeam_queue::ArrayQueue;
 use parking_lot::Mutex;
 
 use crate::denoise::{Cleaner, ModelState};
-use crate::dsp::{Clip, ClipProgress, FRAME, Mixer, Params, SR};
+use crate::dsp::{
+    Clip, ClipProgress, DUCK_HOLD_FRAMES, DUCK_HOLD_FRAMES_AI, Ducker, FRAME, Mixer, Params, SR,
+    VOICE_THRESHOLD,
+};
 use crate::resample::Resampler;
 
 /// How much processing history the GUI scope shows: 3 s of 10 ms frames.
@@ -963,6 +966,7 @@ fn process_loop(
     warn: &Mutex<Option<String>>,
 ) -> Result<()> {
     let mut cleaner = Cleaner::new();
+    let mut ducker = Ducker::default();
     let mut in_res = Resampler::new(mic_rate, SR);
     let mut scratch = [0.0f32; FRAME];
     // Mic samples one 48 kHz frame needs, plus the resampler's lookahead.
@@ -1008,10 +1012,13 @@ fn process_loop(
 
         let p = **params.load();
         let (mut z, prob) = cleaner.process(&x, &p);
+        let mut duck_hold = DUCK_HOLD_FRAMES;
         if let Some(v) = stats.voice.load().as_ref() {
             v.process(&mut z, p.mute);
+            duck_hold = DUCK_HOLD_FRAMES_AI;
         }
         let (voice_gate, level_gate) = cleaner.gate_gains(&p);
+        let duck = ducker.next(p.duck_clips, is_talking(&p, prob, level_gate), duck_hold);
         let frame = ScopeFrame {
             input_db: rms_db(x.iter().map(|s| (s * p.input_gain).clamp(-1.0, 1.0))),
             output_db: rms_db(z.iter().copied()),
@@ -1033,6 +1040,7 @@ fn process_loop(
             p.monitor_clips.then_some(&mut monitor_mix),
             p.sound_gain,
             p.clip_monitor_gain,
+            duck,
         );
         set_f32(&stats.prob, prob);
         stats
@@ -1050,6 +1058,17 @@ fn process_loop(
             mon.send(&gained, &mut scratch);
         }
     }
+}
+
+/// Whether others can hear speech from the microphone in this frame. The voice
+/// gate's own threshold applies while it is on, so clips dip exactly when it opens.
+fn is_talking(p: &Params, prob: f32, level_gate: f32) -> bool {
+    let threshold = if p.voice_gate && !p.bypass {
+        p.voice_threshold
+    } else {
+        VOICE_THRESHOLD
+    };
+    !p.mute && level_gate > 0.5 && prob >= threshold
 }
 
 /// Drop the oldest mic samples once the backlog passes
@@ -1119,6 +1138,103 @@ mod tests {
         });
         assert_eq!(engine.stats().mic_peak, 0.0);
         assert_eq!(engine.stats().out_peak, 0.25);
+    }
+
+    #[test]
+    fn only_audible_speech_counts_as_talking() {
+        let p = Params {
+            voice_gate: true,
+            voice_threshold: 0.9,
+            ..Default::default()
+        };
+        assert!(is_talking(&p, 0.95, 1.0));
+        assert!(!is_talking(&p, 0.8, 1.0), "the voice gate stays closed");
+        assert!(!is_talking(&p, 0.95, 0.1), "the level gate is closed");
+        assert!(!is_talking(&Params { mute: true, ..p }, 0.95, 1.0));
+        let ungated = Params {
+            voice_gate: false,
+            ..p
+        };
+        for p in [ungated, Params { bypass: true, ..p }] {
+            assert!(is_talking(&p, 0.8, 1.0));
+            assert!(!is_talking(&p, 0.3, 1.0));
+        }
+    }
+
+    #[test]
+    fn talking_lowers_clips_in_the_live_mix_only_when_enabled() {
+        const CLIP: f32 = 0.4;
+        // Real speech from three of the bundled voices.
+        let dir = tempfile::tempdir().unwrap();
+        crate::voice_install::samples(dir.path(), &Default::default()).unwrap();
+        let speech = ["af_heart", "am_michael", "bm_daniel"].map(|name| {
+            let audio = crate::decode::load_clip(&dir.path().join(format!("{name}.wav"))).unwrap();
+            audio[..audio.len().min(4 * SR as usize)].to_vec()
+        });
+        for (voice, duck_clips) in speech.iter().zip([true; 3]).chain([(&speech[0], false)]) {
+            let engine = Engine::for_test();
+            engine.play_sound(Clip::new(7, Arc::new(vec![CLIP; 480_000]), 1.0), false);
+            let mic_q = ArrayQueue::new(32_768);
+            let (stop, warn) = (AtomicBool::new(false), Mutex::new(None));
+            // Silence the voice itself so the mix meter reads the clip alone.
+            let params = ArcSwap::from_pointee(Params {
+                model: crate::dsp::Model::Rnnoise,
+                output_gain: 0.0,
+                duck_clips,
+                ..Default::default()
+            });
+            thread::scope(|s| {
+                let worker = s.spawn(|| {
+                    let out = Output::new(Arc::new(OutQueue::new(SR)), SR);
+                    process_loop(
+                        &stop,
+                        &mic_q,
+                        SR,
+                        out,
+                        None,
+                        &engine.stats,
+                        &engine.mixer,
+                        &params,
+                        &warn,
+                    )
+                });
+                // Stay under the backlog limit so no speech is skipped.
+                let feed = |samples: &[f32]| {
+                    let started = std::time::Instant::now();
+                    let mut levels = Vec::new();
+                    for frame in samples.chunks(FRAME) {
+                        while mic_q.len() > FRAME && started.elapsed() < Duration::from_secs(20) {
+                            thread::yield_now();
+                        }
+                        for &sample in frame {
+                            mic_q.push(sample).unwrap();
+                        }
+                        levels.push(engine.stats().out_peak);
+                    }
+                    levels
+                };
+                let talking = feed(voice);
+                let quiet = feed(&vec![0.0; SR as usize * 2]);
+                stop.store(true, Ordering::Relaxed);
+                worker.thread().unpark();
+                worker.join().unwrap().unwrap();
+                // Skip the detector's warm-up and the start of the sentence.
+                let talking = &talking[100..];
+                let lowered = talking.iter().filter(|&&x| x < CLIP * 0.26).count() as f32
+                    / talking.len() as f32;
+                eprintln!(
+                    "duck={duck_clips}: lowered for {:.0}% of speech",
+                    lowered * 100.0
+                );
+                if duck_clips {
+                    assert!(lowered > 0.8, "lowered for {lowered} of the speech");
+                } else {
+                    assert!(talking.iter().all(|x| (x - CLIP).abs() < 1e-3));
+                }
+                let last = *quiet.last().unwrap();
+                assert!((last - CLIP).abs() < 1e-3, "back to full volume: {last}");
+            });
+        }
     }
 
     #[test]

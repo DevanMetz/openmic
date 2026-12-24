@@ -687,7 +687,7 @@ fn keyboard_navigation_reveals_playback_controls_below_a_long_board() {
                 let action = match control {
                     "slider" | "monitor-slider" => egui::Key::ArrowRight,
                     "number" | "monitor-number" => egui::Key::ArrowUp,
-                    "overlap" | "hear" => egui::Key::Space,
+                    "overlap" | "hear" | "duck" => egui::Key::Space,
                     _ => egui::Key::Enter,
                 };
                 draw_board_size(&mut app, &ctx, size, key(action, egui::Modifiers::NONE));
@@ -701,6 +701,10 @@ fn keyboard_navigation_reveals_playback_controls_below_a_long_board() {
                             && app.engine.as_ref().unwrap().take_clips().is_empty()
                     ),
                     "overlap" => assert!(app.settings.overlap_clips),
+                    "duck" => {
+                        assert!(app.settings.duck_clips && app.params().duck_clips);
+                        assert!(app.dirty_since.is_some());
+                    }
                     "hear" => assert!(app.settings.monitor_clips),
                     "monitor-slider" | "monitor-number" => {
                         assert!(app.settings.clip_monitor_volume > MONITOR_GAIN);
