@@ -209,7 +209,7 @@ impl Loudness {
                 .iter()
                 .filter(|(power, _)| *power > floor)
                 .fold((0, 0.0), |(n, sum), (power, _)| (n + 1, sum + power));
-            (count > 0).then(|| sum / count as f32)
+            (count > 0).then_some(sum / count as f32)
         };
         let Some(mean) = above(1e-7).and_then(|mean| above(mean * 0.1)) else {
             return 1.0;
