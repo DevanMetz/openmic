@@ -639,7 +639,8 @@ fn keyboard_navigation_reveals_playback_controls_below_a_long_board() {
                         ),
                         _ => None,
                     })
-                    .unwrap();
+                    // The last controls scroll the heading away on short windows.
+                    .unwrap_or(egui::pos2(size.x - 6.0, size.y * 0.5));
                 for (delta, visible) in [(-1000.0, false), (1000.0, true)] {
                     draw_board_size(
                         &mut app,
@@ -687,7 +688,7 @@ fn keyboard_navigation_reveals_playback_controls_below_a_long_board() {
                 let action = match control {
                     "slider" | "monitor-slider" => egui::Key::ArrowRight,
                     "number" | "monitor-number" => egui::Key::ArrowUp,
-                    "overlap" | "hear" | "duck" => egui::Key::Space,
+                    "overlap" | "hear" | "duck" | "match" => egui::Key::Space,
                     _ => egui::Key::Enter,
                 };
                 draw_board_size(&mut app, &ctx, size, key(action, egui::Modifiers::NONE));
@@ -703,6 +704,10 @@ fn keyboard_navigation_reveals_playback_controls_below_a_long_board() {
                     "overlap" => assert!(app.settings.overlap_clips),
                     "duck" => {
                         assert!(app.settings.duck_clips && app.params().duck_clips);
+                        assert!(app.dirty_since.is_some());
+                    }
+                    "match" => {
+                        assert!(app.settings.match_clips && app.params().match_clips);
                         assert!(app.dirty_since.is_some());
                     }
                     "hear" => assert!(app.settings.monitor_clips),
@@ -3857,7 +3862,7 @@ fn capturing_shortcuts_does_not_edit_the_focused_search_or_volume() {
                 app.settings.highpass_hz = 132.456;
                 app.pad_filter = "tar".into();
                 let mut expected = serde_json::to_value(&app.settings).unwrap();
-                let combo = crate::hotkeys::combo(captured, modifiers).ok();
+                let combo = crate::hotkeys::combo(captured, modifiers, false).ok();
                 if let Some(combo) = &combo {
                     expected["sounds"][11]["hotkey"] = serde_json::json!(combo);
                 }
@@ -4083,7 +4088,8 @@ fn completing_capture_preserves_fresh_input_later_in_the_same_frame() {
                 };
                 if !cancel {
                     expected["sounds"][11]["hotkey"] = serde_json::json!(
-                        crate::hotkeys::combo(physical.unwrap_or(logical), modifiers).unwrap()
+                        crate::hotkeys::combo(physical.unwrap_or(logical), modifiers, false)
+                            .unwrap()
                     );
                 }
                 let ctx = egui::Context::default();
@@ -4358,7 +4364,8 @@ fn capture_owns_clipboard_composition_and_multiple_held_keys() {
                 };
                 if mode != "cancel" {
                     expected["sounds"][11]["hotkey"] = serde_json::json!(
-                        crate::hotkeys::combo(physical.unwrap_or(logical), modifiers).unwrap()
+                        crate::hotkeys::combo(physical.unwrap_or(logical), modifiers, false)
+                            .unwrap()
                     );
                 }
                 for repeat in 0..4 {
@@ -4803,8 +4810,8 @@ fn opening_clip_capture_preserves_the_following_combination_and_pad_focus() {
                         let mut expected = serde_json::to_value(&app.settings).unwrap();
                         let save = completion != egui::Key::Escape;
                         let modifiers = if save { ctrl } else { egui::Modifiers::NONE };
-                        let combo =
-                            save.then(|| crate::hotkeys::combo(completion, modifiers).unwrap());
+                        let combo = save
+                            .then(|| crate::hotkeys::combo(completion, modifiers, false).unwrap());
                         if let Some(combo) = &combo {
                             expected["sounds"][11]["hotkey"] = serde_json::json!(combo);
                         }
@@ -5544,7 +5551,8 @@ fn snapshot_soundboard_shortcut_input_ownership() {
                 };
                 if saved {
                     expected["sounds"][11]["hotkey"] = serde_json::json!(
-                        crate::hotkeys::combo(physical.unwrap_or(logical), modifiers).unwrap()
+                        crate::hotkeys::combo(physical.unwrap_or(logical), modifiers, false)
+                            .unwrap()
                     );
                 }
                 let ctx = egui::Context::default();
@@ -8414,7 +8422,9 @@ fn an_empty_trim_explains_the_silent_pad_and_can_be_corrected() {
             end,
             ..app.settings.sounds[0].clone()
         };
-        app.play_decoded_clip(&pad, &samples);
+        let clip =
+            Clip::new(clip_key(&path), Arc::clone(&samples), 1.0).with_trim(pad.start, pad.end);
+        app.play_decoded_clip(&pad, clip);
         app.sync_clip_progress();
 
         assert_eq!(
@@ -8435,7 +8445,9 @@ fn an_empty_trim_explains_the_silent_pad_and_can_be_corrected() {
             end: Some(0.75),
             ..pad
         };
-        app.play_decoded_clip(&corrected, &samples);
+        let clip = Clip::new(clip_key(&path), Arc::clone(&samples), 1.0)
+            .with_trim(corrected.start, corrected.end);
+        app.play_decoded_clip(&corrected, clip);
         assert_eq!(app.sound_status, ("Playing · shortened".into(), GREEN));
         let clips = app.engine.as_ref().unwrap().take_clips();
         assert_eq!(clips.len(), 1);

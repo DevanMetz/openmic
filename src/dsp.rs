@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod effects;
+pub mod loudness;
 
 pub const SR: u32 = 48_000;
 pub const FRAME: usize = 480; // 10 ms at 48 kHz, the RNNoise frame size
@@ -35,6 +36,10 @@ pub struct Params {
     pub clip_monitor_gain: f32,
     /// Lower clips while the microphone picks up speech.
     pub duck_clips: bool,
+    /// Play clips at a similar loudness.
+    pub match_clips: bool,
+    /// Keep speech near this level, dBFS.
+    pub level_target_db: Option<f32>,
     pub gate_enabled: bool,
     pub gate_threshold_db: f32,
     pub highpass: bool,
@@ -43,6 +48,12 @@ pub struct Params {
     pub voice_threshold: f32,
     pub bypass: bool,
     pub mute: bool,
+    /// A push-to-talk key is set, so a muted microphone stays ready to open.
+    pub push_to_talk: bool,
+    /// The push-to-talk key is down.
+    pub talk_held: bool,
+    /// The push-to-mute key is down.
+    pub mute_held: bool,
     pub monitor_on: bool,
     pub monitor_clips: bool,
 }
@@ -59,6 +70,8 @@ impl Default for Params {
             sound_gain: 1.0,
             clip_monitor_gain: 1.0,
             duck_clips: false,
+            match_clips: false,
+            level_target_db: None,
             gate_enabled: false,
             gate_threshold_db: -50.0,
             highpass: true,
@@ -67,9 +80,35 @@ impl Default for Params {
             voice_threshold: VOICE_THRESHOLD,
             bypass: false,
             mute: false,
+            push_to_talk: false,
+            talk_held: false,
+            mute_held: false,
             monitor_on: false,
             monitor_clips: false,
         }
+    }
+}
+
+impl Params {
+    /// Whether others can't hear the microphone right now.
+    pub fn silenced(&self) -> bool {
+        self.mute_held || (self.mute && !(self.push_to_talk && self.talk_held))
+    }
+
+    /// Voice probability that counts as speech: the voice gate's own threshold
+    /// while it is on, so everything that reacts to speech agrees with it.
+    pub fn speech_threshold(&self) -> f32 {
+        if self.voice_gate && !self.bypass {
+            self.voice_threshold
+        } else {
+            VOICE_THRESHOLD
+        }
+    }
+
+    /// Muted with no key that could open the microphone at any moment, so the
+    /// voice chain can rest.
+    pub fn resting(&self) -> bool {
+        self.mute && !self.push_to_talk
     }
 }
 
@@ -114,9 +153,9 @@ pub fn apply_processing(
         z
     };
     for s in &mut z {
-        *s = (*s * p.output_gain).clamp(-1.0, 1.0);
+        *s *= p.output_gain;
     }
-    if p.mute {
+    if p.resting() {
         z.fill(0.0);
     }
     z
@@ -345,6 +384,8 @@ pub struct Clip {
     pub looping: bool,
     /// The pad's own volume, on top of the soundboard volume.
     pub gain: f32,
+    /// Brings the clip to the common loudness while clips are matched.
+    pub match_gain: f32,
 }
 
 impl Clip {
@@ -358,6 +399,7 @@ impl Clip {
             paused: false,
             looping: false,
             gain,
+            match_gain: 1.0,
         }
     }
 
@@ -477,7 +519,7 @@ impl Mixer {
     /// Mix the playing clips into `frame` in place, advancing/completing playback.
     #[cfg(test)]
     pub fn mix(&mut self, frame: &mut [f32], gain: f32) {
-        self.mix_with_monitor(frame, None, gain, 1.0, Fade::NONE);
+        self.mix_with_monitor(frame, None, gain, 1.0, Fade::NONE, false);
     }
 
     /// Advance clips once while optionally adding them to a separate monitor mix.
@@ -488,13 +530,14 @@ impl Mixer {
         gain: f32,
         clip_monitor_gain: f32,
         duck: Fade,
+        match_clips: bool,
     ) {
         if self.voices.is_empty() {
             return;
         }
         let frame_len = frame.len();
         for clip in self.voices.iter_mut().filter(|v| !v.paused) {
-            let g = gain * clip.gain;
+            let g = gain * clip.gain * if match_clips { clip.match_gain } else { 1.0 };
             let mut offset = 0;
             // A trim can end anywhere in the output buffer, even multiple times.
             let len = clip.samples().len();
@@ -516,9 +559,6 @@ impl Mixer {
                     clip.pos = 0;
                 }
             }
-        }
-        for s in frame {
-            *s = s.clamp(-1.0, 1.0);
         }
         self.voices.retain(|v| v.pos < v.samples().len());
     }
@@ -692,7 +732,14 @@ mod tests {
         for (level, expected) in [(1., 0.375), (0.25, 0.1875), (0., 0.125)] {
             let mut output = [0.125; 2];
             let mut headphones = output;
-            mixer.mix_with_monitor(&mut output, Some(&mut headphones), 0.5, level, Fade::NONE);
+            mixer.mix_with_monitor(
+                &mut output,
+                Some(&mut headphones),
+                0.5,
+                level,
+                Fade::NONE,
+                false,
+            );
             assert_eq!(output, [0.375; 2]);
             assert_eq!(headphones, [expected; 2]);
         }
@@ -705,12 +752,19 @@ mod tests {
         mixer.play(clip(1, vec![0.4; 4]), false);
         let mut output = [0.2; 2];
         let mut monitor = [0.0; 2];
-        mixer.mix_with_monitor(&mut output, Some(&mut monitor), 0.5, 1.0, Fade::NONE);
+        mixer.mix_with_monitor(&mut output, Some(&mut monitor), 0.5, 1.0, Fade::NONE, false);
         assert_eq!(output, [0.4; 2]);
         assert_eq!(monitor, [0.2; 2]);
         let mut output = [0.2; 2];
         let mut voice_monitor = [0.2; 2];
-        mixer.mix_with_monitor(&mut output, Some(&mut voice_monitor), 0.5, 1.0, Fade::NONE);
+        mixer.mix_with_monitor(
+            &mut output,
+            Some(&mut voice_monitor),
+            0.5,
+            1.0,
+            Fade::NONE,
+            false,
+        );
         assert_eq!(output, [0.4; 2]);
         assert_eq!(voice_monitor, [0.4; 2]);
         assert!(mixer.playing_keys().is_empty());
@@ -726,7 +780,7 @@ mod tests {
         mixer.play(clip, false);
         let mut main = [0.; 5];
         let mut headphones = [0.; 5];
-        mixer.mix_with_monitor(&mut main, Some(&mut headphones), 1., 0.5, Fade::NONE);
+        mixer.mix_with_monitor(&mut main, Some(&mut headphones), 1., 0.5, Fade::NONE, false);
         assert_eq!(main, [0.25, -0.5, 0.25, -0.5, 0.25]);
         assert_eq!(headphones, main.map(|x| x * 0.5));
         assert_eq!(mixer.progress()[0].fraction, 0.5);
@@ -754,7 +808,7 @@ mod tests {
         let mut frame = |fade: Fade| {
             let mut main = [0.0; FRAME];
             let mut headphones = [0.0; FRAME];
-            mixer.mix_with_monitor(&mut main, Some(&mut headphones), 1.0, 0.5, fade);
+            mixer.mix_with_monitor(&mut main, Some(&mut headphones), 1.0, 0.5, fade, false);
             for (s, local) in main.iter().zip(&headphones) {
                 assert!((s - last).abs() < 1e-3, "fades never click: {last} to {s}");
                 assert!((local - s * 0.5).abs() < 1e-6);

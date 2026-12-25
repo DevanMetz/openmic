@@ -114,7 +114,9 @@ impl Hotkeys {
                 (Command::ToggleMute, 0, None)
                 | (Command::ToggleBypass, 1, None)
                 | (Command::StopClips, 2, None)
-                | (Command::Dictate, 3, None) => true,
+                | (Command::Dictate, 3, None)
+                | (Command::PushToTalk(true), 5, None)
+                | (Command::PushToMute(true), 6, None) => true,
                 (Command::PlayPad(path), 4, Some(exp)) => path.as_path() == exp,
                 _ => false,
             };
@@ -216,7 +218,8 @@ impl Hotkeys {
 ///
 /// Ordinary keys need Ctrl or Alt so a shortcut can't swallow normal
 /// typing; F13-F24 (spare keys on macro pads and stream decks) work alone.
-pub fn combo(key: egui::Key, mods: egui::Modifiers) -> Result<String, &'static str> {
+/// A key to `hold` while talking can also be a plain function key or Insert.
+pub fn combo(key: egui::Key, mods: egui::Modifiers, hold: bool) -> Result<String, &'static str> {
     let name = match key.name() {
         "Equals" | "Plus" => "Equal",
         "Backtick" => "Backquote",
@@ -226,10 +229,14 @@ pub fn combo(key: egui::Key, mods: egui::Modifiers) -> Result<String, &'static s
     };
     let spare = matches!(
         name.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()),
-        Some(13..=24)
-    );
+        Some(n) if (13..=24).contains(&n) || hold && n <= 12
+    ) || hold && name == "Insert";
     if !spare && !mods.ctrl && !mods.alt {
-        return Err("Hold Ctrl or Alt with the key (F13-F24 work alone)");
+        return Err(if hold {
+            "Hold Ctrl or Alt with the key (F1-F24 and Insert work alone)"
+        } else {
+            "Hold Ctrl or Alt with the key (F13-F24 work alone)"
+        });
     }
     let mut text = String::new();
     for (held, label) in [
@@ -270,27 +277,70 @@ mod tests {
 
     #[test]
     fn combos_read_naturally_and_parse() {
-        assert_eq!(combo(egui::Key::Num1, CTRL_ALT).unwrap(), "Ctrl+Alt+1");
         assert_eq!(
-            combo(egui::Key::M, egui::Modifiers::CTRL | egui::Modifiers::SHIFT).unwrap(),
+            combo(egui::Key::Num1, CTRL_ALT, false).unwrap(),
+            "Ctrl+Alt+1"
+        );
+        assert_eq!(
+            combo(
+                egui::Key::M,
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                false
+            )
+            .unwrap(),
             "Ctrl+Shift+M"
         );
         assert_eq!(
-            combo(egui::Key::Equals, egui::Modifiers::ALT).unwrap(),
+            combo(egui::Key::Equals, egui::Modifiers::ALT, false).unwrap(),
             "Alt+Equal"
         );
-        assert_eq!(combo(egui::Key::F13, egui::Modifiers::NONE).unwrap(), "F13");
+        assert_eq!(
+            combo(egui::Key::F13, egui::Modifiers::NONE, false).unwrap(),
+            "F13"
+        );
     }
 
     #[test]
     fn plain_typing_keys_are_refused() {
-        assert!(combo(egui::Key::M, egui::Modifiers::NONE).is_err());
-        assert!(combo(egui::Key::M, egui::Modifiers::SHIFT).is_err());
-        assert!(combo(egui::Key::F5, egui::Modifiers::NONE).is_err());
+        assert!(combo(egui::Key::M, egui::Modifiers::NONE, false).is_err());
+        assert!(combo(egui::Key::M, egui::Modifiers::SHIFT, false).is_err());
+        assert!(combo(egui::Key::F5, egui::Modifiers::NONE, false).is_err());
         assert!(
-            combo(egui::Key::F30, CTRL_ALT).is_err(),
+            combo(egui::Key::F30, CTRL_ALT, false).is_err(),
             "Windows has no F30 shortcut"
         );
+    }
+
+    #[test]
+    fn keys_to_hold_can_be_plain_function_keys_but_never_typing_keys() {
+        for (key, name) in [
+            (egui::Key::F1, "F1"),
+            (egui::Key::F8, "F8"),
+            (egui::Key::F13, "F13"),
+            (egui::Key::Insert, "Insert"),
+        ] {
+            assert_eq!(combo(key, egui::Modifiers::NONE, true).unwrap(), name);
+        }
+        for key in [egui::Key::M, egui::Key::Space, egui::Key::Home] {
+            assert!(combo(key, egui::Modifiers::NONE, true).is_err());
+            assert!(combo(key, egui::Modifiers::SHIFT, true).is_err());
+        }
+        assert!(combo(egui::Key::Insert, egui::Modifiers::NONE, false).is_err());
+        assert_eq!(combo(egui::Key::M, CTRL_ALT, true).unwrap(), "Ctrl+Alt+M");
+    }
+
+    #[test]
+    fn held_microphone_keys_release_even_after_being_reassigned() {
+        for (press, release) in [
+            (Command::PushToTalk(true), Command::PushToTalk(false)),
+            (Command::PushToMute(true), Command::PushToMute(false)),
+        ] {
+            let mut actions = Actions::default();
+            actions.bindings.insert(1, press.clone());
+            assert_eq!(actions.event(1, HotKeyState::Pressed), Some(press));
+            actions.bindings.insert(1, Command::ToggleBypass);
+            assert_eq!(actions.event(1, HotKeyState::Released), Some(release));
+        }
     }
 
     #[test]

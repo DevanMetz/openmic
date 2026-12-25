@@ -26,6 +26,11 @@ BOARD = [
     "engine::tests::only_audible_speech_counts_as_talking",
     "engine::tests::talking_lowers_clips_in_the_live_mix_only_when_enabled",
     "dsp::tests::looping_trim_wraps_without_gaps_and_stops_at_the_next_end_when_disabled",
+    "dsp::loudness::tests::matched_clips_play_at_one_loudness_and_pad_volume_still_applies",
+    "dsp::loudness::tests::limiting_leaves_normal_audio_exact_and_never_clips_loud_peaks",
+    "gui::sound_tab::tests::pages_group_pads_without_touching_the_rest_of_the_board",
+    "gui::sound_tab::tests::dropping_a_pad_on_a_page_name_moves_it_there",
+    "gui::sound_tab::tests::imported_files_land_on_the_page_they_were_dropped_on",
     "gui::clips::tests::edit_loop_toggles_the_pad_and_hotkey_without_stopping_other_sounds",
     "gui::clips::tests::trim_menu_tab_navigation_reaches_only_named_usable_controls",
     "gui::clips::tests::first_number_entry_preserves_typing_caret_movement_and_selection",
@@ -114,7 +119,7 @@ def verify(feature, online):
             if board:
                 run(*cargo, "--ignored", "--exact", FOCUS, expected=[FOCUS])
                 check_files([f"board-playback-{control}-{theme}.png"
-                             for control in ("stop", "slider", "number", "hear", "monitor-slider", "monitor-number", "overlap", "duck")
+                             for control in ("stop", "slider", "number", "hear", "monitor-slider", "monitor-number", "overlap", "duck", "match")
                              for theme in ("dark", "light")] + ["soundboard-focus.json", "soundboard-loop.png"])
             if online:
                 env["OPENMIC_TEST_VOICE_ROOT"] = str(Path(work) / "online")

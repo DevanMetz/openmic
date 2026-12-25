@@ -357,8 +357,9 @@ impl App {
     }
 
     fn signal_status(&self, ui: &mut Ui, rect: Rect, compact: bool) {
-        let (state, color) = match (self.engine.is_some(), self.settings.mute) {
+        let (state, color) = match (self.engine.is_some(), self.mic_silenced()) {
             (true, true) => ("Muted", RED),
+            (true, false) if self.settings.mute => ("Talking", GREEN),
             (true, false) => ("Live", GREEN),
             (false, _) if self.waiting_for_device => ("Waiting for a device", AMBER),
             (false, _) => ("Stopped", MUTED),

@@ -49,6 +49,8 @@ impl App {
                 let h = &self.settings.hotkeys;
                 let rows = [
                     ("Mute mic", Binding::Mute, h.mute.clone()),
+                    ("Push to talk", Binding::PushToTalk, h.push_to_talk.clone()),
+                    ("Push to mute", Binding::PushToMute, h.push_to_mute.clone()),
                     ("Bypass processing", Binding::Bypass, h.bypass.clone()),
                     ("Stop all clips", Binding::StopClips, h.stop_clips.clone()),
                     ("Speech to text", Binding::Dictate, h.dictate.clone()),
@@ -71,8 +73,10 @@ impl App {
                             Ok(()) => (String::new(), MUTED),
                             Err(e) => (e.to_string(), AMBER),
                         };
+                        self.release_talk();
                     }
                 }
+                ui.weak("Hold Push to talk to speak while the mic is muted. Hold Push to mute to go silent for a moment.");
                 ui.weak("Use Edit on a sound pad to set its hotkey.");
                 if !self.hotkey_status.0.is_empty() {
                     ui.label(
@@ -311,6 +315,8 @@ impl App {
                 if !waiting && let (Some(current), Some(keys)) = (current, &self.hotkeys) {
                     let cmd = match &binding {
                         Binding::Mute => Command::ToggleMute,
+                        Binding::PushToTalk => Command::PushToTalk(true),
+                        Binding::PushToMute => Command::PushToMute(true),
                         Binding::Bypass => Command::ToggleBypass,
                         Binding::StopClips => Command::StopClips,
                         Binding::Dictate => Command::Dictate,
@@ -903,6 +909,8 @@ mod tests {
                         app.settings.hotkeys.bypass = Some("Ctrl+Alt+Shift+BracketRight".into());
                         app.settings.hotkeys.stop_clips = Some("Ctrl+Alt+Shift+PageDown".into());
                         app.settings.hotkeys.dictate = Some("Ctrl+Alt+Shift+F24".into());
+                        app.settings.hotkeys.push_to_talk = Some("Ctrl+Alt+Shift+ArrowDown".into());
+                        app.settings.hotkeys.push_to_mute = Some("Ctrl+Alt+Shift+Backquote".into());
                         let original = serde_json::to_value(&app.settings).unwrap();
                         let ctx = egui::Context::default();
                         ctx.options_mut(|options| {
@@ -919,10 +927,21 @@ mod tests {
                         for _ in 0..3 {
                             draw_size(&mut app, &ctx, size, Vec::new());
                         }
+                        // Rows below a short window aren't painted; look at them all.
+                        let tall_size = egui::vec2(size.x, 900.0);
+                        let mut tall = draw_size(&mut app, &ctx, tall_size, Vec::new());
+                        for _ in 0..3 {
+                            tall = draw_size(&mut app, &ctx, tall_size, Vec::new());
+                        }
+                        for _ in 0..3 {
+                            draw_size(&mut app, &ctx, size, Vec::new());
+                        }
                         let output = draw_size(&mut app, &ctx, size, Vec::new());
                         let names = if page == Page::Settings {
                             vec![
                                 "Ctrl+Alt+Shift+ArrowRight",
+                                "Ctrl+Alt+Shift+ArrowDown",
+                                "Ctrl+Alt+Shift+Backquote",
                                 "Ctrl+Alt+Shift+BracketRight",
                                 "Ctrl+Alt+Shift+PageDown",
                                 "Ctrl+Alt+Shift+F24",
@@ -943,7 +962,7 @@ mod tests {
                                         && node.value() == Some(name)),
                                 "the complete combination stays accessible"
                             );
-                            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                            assert!(tall.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
                                 if text.galley.text() == name && text.visual_bounding_rect().width() <= 150.0)),
                                 "a long combination stays within its value column");
                         }
@@ -963,7 +982,7 @@ mod tests {
                                     })
                             })
                             .collect();
-                        assert_eq!(controls.len(), if page == Page::Settings { 8 } else { 2 });
+                        assert_eq!(controls.len(), if page == Page::Settings { 12 } else { 2 });
                         for (target, node) in controls {
                             let bounds = node.bounds().unwrap();
                             assert!(
@@ -1940,8 +1959,9 @@ mod tests {
                             let mut expected = serde_json::to_value(&app.settings).unwrap();
                             let save = completion != egui::Key::Escape;
                             let modifiers = if save { ctrl } else { egui::Modifiers::NONE };
-                            let combo =
-                                save.then(|| crate::hotkeys::combo(completion, modifiers).unwrap());
+                            let combo = save.then(|| {
+                                crate::hotkeys::combo(completion, modifiers, false).unwrap()
+                            });
                             if let Some(combo) = &combo {
                                 expected["hotkeys"][slot] = serde_json::json!(combo);
                             }
@@ -2207,8 +2227,8 @@ mod tests {
                         } else {
                             egui::Modifiers::NONE
                         };
-                        let combo =
-                            save.then(|| crate::hotkeys::combo(physical, modifiers).unwrap());
+                        let combo = save
+                            .then(|| crate::hotkeys::combo(physical, modifiers, false).unwrap());
                         if let Some(combo) = &combo {
                             if page == Page::Soundboard {
                                 expected["sounds"][11]["hotkey"] = serde_json::json!(combo);
@@ -7156,7 +7176,7 @@ mod tests {
                         egui::Event::PointerMoved(egui::pos2(size.x - 14.0, size.y - 60.0)),
                         egui::Event::MouseWheel {
                             unit: egui::MouseWheelUnit::Point,
-                            delta: egui::vec2(0.0, -20.0),
+                            delta: egui::vec2(0.0, -120.0),
                             modifiers: egui::Modifiers::NONE,
                             phase: egui::TouchPhase::Move,
                         },

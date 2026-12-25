@@ -9,6 +9,7 @@ use eframe::egui::{
 };
 
 use crate::config::Settings;
+use crate::dsp::loudness::{LEVEL_TARGET_DB, LEVEL_TARGET_RANGE};
 use crate::dsp::{
     self, GATE_THRESHOLD_RANGE, HIGHPASS_HZ, HIGHPASS_RANGE, INPUT_GAIN_RANGE, Model,
     OUTPUT_GAIN_RANGE, VOICE_THRESHOLD,
@@ -878,6 +879,48 @@ pub fn voice_rows(
         -50.0,
     );
 
+    // ---- Even voice (automatic leveling) -----------------------------------
+    let row = Row {
+        id: "even",
+        on: Some(s.level_voice),
+        title: "Keep my voice even",
+        explain: "Raises quiet speech, lowers loud",
+        value: format!("{:.0} dB", s.level_target_db),
+        unit: "dB",
+        value_link: None,
+        cursor: CursorIcon::ResizeVertical,
+    };
+    let target_db = s.level_target_db;
+    let input = draw_row(ui, &row, |p, r, _| {
+        if live {
+            trace(p, r, frames, |f| level_y(r, f.output_db), output_color);
+        }
+        dashed(p, r, level_y(r, target_db), threshold_color);
+        if !live {
+            idle(p, r, "Speech stays near the line", weak, background);
+        }
+    });
+    changed.settings |= toggle(input.switched, &mut s.level_voice);
+    changed.settings |= drag_to(
+        &input.picture,
+        input.picture.rect,
+        &mut s.level_target_db,
+        |pos, rect| {
+            let r = rect.shrink2(Vec2::new(4.0, 2.0));
+            let db = FLOOR_DB * (pos.y - r.top()) / r.height();
+            db.round()
+                .clamp(*LEVEL_TARGET_RANGE.start(), *LEVEL_TARGET_RANGE.end())
+        },
+    ) | value_control(
+        ui,
+        &row,
+        &input,
+        &mut s.level_target_db,
+        1.0,
+        LEVEL_TARGET_RANGE,
+        LEVEL_TARGET_DB,
+    );
+
     // ---- Mic output --------------------------------------------------------
     let row = Row {
         id: "out",
@@ -1199,6 +1242,7 @@ mod tests {
             "noise" => &mut settings.strength,
             "voice" => &mut settings.voice_threshold,
             "level" => &mut settings.gate_threshold_db,
+            "even" => &mut settings.level_target_db,
             "out" => &mut settings.output_gain_db,
             "monitor" => &mut settings.monitor_volume,
             _ => panic!("unknown voice control {id}"),
@@ -1407,6 +1451,14 @@ mod tests {
                     -48.0,
                     1.0,
                     GATE_THRESHOLD_RANGE,
+                ),
+                (
+                    "even",
+                    "Keep my voice even",
+                    -20.0,
+                    -18.0,
+                    1.0,
+                    LEVEL_TARGET_RANGE,
                 ),
                 ("out", "Mic output", 0.0, 1.0, 1.0, OUTPUT_GAIN_RANGE),
                 ("monitor", "Hear yourself", 0.5, 0.52, 100.0, 0.0..=1.0),
@@ -1650,6 +1702,14 @@ mod tests {
                 1.0,
                 GATE_THRESHOLD_RANGE,
             ),
+            (
+                "even",
+                "Keep my voice even",
+                -20.63,
+                1.0,
+                1.0,
+                LEVEL_TARGET_RANGE,
+            ),
             ("out", "Mic output", -2.33, 1.0, 0.5, OUTPUT_GAIN_RANGE),
             ("monitor", "Hear yourself", 0.43561, 100.0, 0.01, 0.0..=1.0),
         ] {
@@ -1830,6 +1890,7 @@ mod tests {
                 "Remove noise",
                 "Speech gate",
                 "Quiet cut-off",
+                "Keep my voice even",
                 "Mic output",
                 "Hear yourself"
             ]
@@ -1897,6 +1958,10 @@ mod tests {
         assert!(!s.gate);
         click(&ctx, &mut s, &mut before_off, switch_at(level));
         assert!(s.gate, "the quiet cut-off switch turned it on");
+        let even = picture(&ctx, &mut s, "even");
+        assert!(!s.level_voice);
+        click(&ctx, &mut s, &mut before_off, switch_at(even));
+        assert!(s.level_voice, "the even voice switch turned it on");
 
         // Noise off remembers the strength and brings it back.
         s.strength = 0.7;

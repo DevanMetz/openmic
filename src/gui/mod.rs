@@ -146,6 +146,10 @@ pub enum Command {
     ToggleCollapse,
     StopClips,
     PlayPad(PathBuf),
+    /// The push-to-talk key went down (true) or came up.
+    PushToTalk(bool),
+    /// The push-to-mute key went down (true) or came up.
+    PushToMute(bool),
     /// The speech-to-text shortcut went down...
     Dictate,
     /// ...and came back up.
@@ -156,7 +160,12 @@ pub enum Command {
 impl Command {
     /// What letting go of this command's shortcut does, if anything.
     pub fn released(&self) -> Option<Command> {
-        (*self == Command::Dictate).then_some(Command::DictateReleased)
+        match self {
+            Command::Dictate => Some(Command::DictateReleased),
+            Command::PushToTalk(true) => Some(Command::PushToTalk(false)),
+            Command::PushToMute(true) => Some(Command::PushToMute(false)),
+            _ => None,
+        }
     }
 }
 
@@ -164,6 +173,8 @@ impl Command {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Binding {
     Mute,
+    PushToTalk,
+    PushToMute,
     Bypass,
     StopClips,
     Dictate,
@@ -172,6 +183,7 @@ enum Binding {
 
 struct CachedClip {
     samples: Arc<Vec<f32>>,
+    loudness: dsp::loudness::Loudness,
     peaks: Arc<Vec<f32>>,
     bytes: u64,
     modified: Option<SystemTime>,
@@ -215,6 +227,8 @@ pub struct App {
     /// The soundboard's search text.
     pad_filter: String,
     pad_view: sound_tab::PadView,
+    /// Text in the page menus: a new page's name, or a rename in progress.
+    page_name: String,
     /// A strip pad to reveal and focus when the board next draws.
     pad_to_reveal: Option<PathBuf>,
     /// A clip name being edited, separate from its saved display name.
@@ -277,6 +291,9 @@ pub struct App {
     hotkeys: Option<Hotkeys>,
     /// Waiting for the user to press a shortcut for this binding.
     capturing: Option<Binding>,
+    /// The push-to-talk and push-to-mute keys are down.
+    talk_held: bool,
+    mute_held: bool,
     hotkey_status: Status,
     /// Speech-to-text model download and transcription.
     dictation: Dictation,
@@ -421,6 +438,7 @@ impl App {
             pad_durations: durations::Durations::default(),
             pad_filter: String::new(),
             pad_view: sound_tab::PadView::All,
+            page_name: String::new(),
             pad_to_reveal: None,
             renaming_pad: None,
             trim_clip: None,
@@ -458,6 +476,8 @@ impl App {
             tray: None,
             hotkeys: None,
             capturing: None,
+            talk_held: false,
+            mute_held: false,
             hotkey_status: (String::new(), MUTED),
             dictation: Dictation::new(|| {}),
             dictating: None,
@@ -503,6 +523,13 @@ impl App {
             sound_gain: s.sound_volume.clamp(0.0, 1.0),
             clip_monitor_gain: s.clip_monitor_volume.clamp(0., 1.),
             duck_clips: s.duck_clips,
+            match_clips: s.match_clips,
+            level_target_db: s.level_voice.then(|| {
+                s.level_target_db.clamp(
+                    *dsp::loudness::LEVEL_TARGET_RANGE.start(),
+                    *dsp::loudness::LEVEL_TARGET_RANGE.end(),
+                )
+            }),
             gate_enabled: s.gate,
             gate_threshold_db: s.gate_threshold_db.clamp(
                 *dsp::GATE_THRESHOLD_RANGE.start(),
@@ -516,6 +543,9 @@ impl App {
             voice_threshold: s.voice_threshold.clamp(0.0, 1.0),
             bypass: s.bypass,
             mute: s.mute,
+            push_to_talk: s.hotkeys.push_to_talk.is_some(),
+            talk_held: self.talk_held,
+            mute_held: self.mute_held,
             monitor_on: s.monitor,
             monitor_clips: s.monitor_clips,
         }
@@ -544,6 +574,26 @@ impl App {
             engine.set_params(self.params());
         }
         self.dirty_since.get_or_insert(Instant::now());
+    }
+
+    /// Push keys change the live microphone but no saved setting.
+    fn apply_push(&self) {
+        if let Some(engine) = &self.engine {
+            engine.set_params(self.params());
+        }
+    }
+
+    /// Registering shortcuts again can lose the release of a key that is down,
+    /// so close the microphone rather than risk leaving it open.
+    fn release_talk(&mut self) {
+        if std::mem::take(&mut self.talk_held) {
+            self.apply_push();
+        }
+    }
+
+    /// Whether others can't hear the microphone right now, counting held keys.
+    fn mic_silenced(&self) -> bool {
+        self.params().silenced()
     }
 
     fn touch(&mut self) {
@@ -954,6 +1004,14 @@ impl App {
                 self.set_collapsed(ctx, collapse);
             }
             Command::StopClips => self.stop_clips(),
+            Command::PushToTalk(held) => {
+                self.talk_held = held;
+                self.apply_push();
+            }
+            Command::PushToMute(held) => {
+                self.mute_held = held;
+                self.apply_push();
+            }
             Command::PlayPad(path) => {
                 if let Some(index) = self.settings.sounds.iter().position(|p| p.path == path) {
                     if self.settings.sounds[index].looping {
@@ -1202,6 +1260,8 @@ impl App {
         let h = &self.settings.hotkeys;
         [
             (&h.mute, Command::ToggleMute),
+            (&h.push_to_talk, Command::PushToTalk(true)),
+            (&h.push_to_mute, Command::PushToMute(true)),
             (&h.bypass, Command::ToggleBypass),
             (&h.stop_clips, Command::StopClips),
             (&h.dictate, Command::Dictate),
@@ -1224,6 +1284,8 @@ impl App {
         let h = &self.settings.hotkeys;
         let globals = [
             (h.mute.as_deref(), 0u8),
+            (h.push_to_talk.as_deref(), 5u8),
+            (h.push_to_mute.as_deref(), 6u8),
             (h.bypass.as_deref(), 1u8),
             (h.stop_clips.as_deref(), 2u8),
             (h.dictate.as_deref(), 3u8),
@@ -1251,6 +1313,7 @@ impl App {
         {
             return;
         }
+        self.release_talk();
         let bindings = self.hotkey_bindings();
         let Some(hotkeys) = &mut self.hotkeys else {
             return;
@@ -1277,6 +1340,8 @@ impl App {
         let h = &mut self.settings.hotkeys;
         match binding {
             Binding::Mute => Some(&mut h.mute),
+            Binding::PushToTalk => Some(&mut h.push_to_talk),
+            Binding::PushToMute => Some(&mut h.push_to_mute),
             Binding::Bypass => Some(&mut h.bypass),
             Binding::StopClips => Some(&mut h.stop_clips),
             Binding::Dictate => Some(&mut h.dictate),
@@ -1298,6 +1363,8 @@ impl App {
             let h = &mut self.settings.hotkeys;
             let slots = [
                 &mut h.mute,
+                &mut h.push_to_talk,
+                &mut h.push_to_mute,
                 &mut h.bypass,
                 &mut h.stop_clips,
                 &mut h.dictate,
@@ -1314,10 +1381,18 @@ impl App {
             *slot = combo.clone();
         }
         self.hotkey_status = match combo {
+            Some(combo) if *binding == Binding::PushToTalk && !self.settings.mute => (
+                format!("{combo} set. Mute the mic, then hold it to talk."),
+                GREEN,
+            ),
             Some(combo) => (format!("{combo} set"), GREEN),
             None => ("Shortcut cleared".into(), MUTED),
         };
-        self.touch();
+        // A key that no longer does this can't be holding the mic open or shut.
+        let h = &self.settings.hotkeys;
+        self.talk_held &= h.push_to_talk.is_some();
+        self.mute_held &= h.push_to_mute.is_some();
+        self.apply_live();
     }
 
     /// Record the next key press as a shortcut for the binding being set.
@@ -1375,7 +1450,10 @@ impl App {
                     )
                 })
                 .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)));
-        let combination = pressed.map(|(_, _, _, key, modifiers)| hotkeys::combo(key, modifiers));
+        let combination = pressed.map(|(_, _, _, key, modifiers)| {
+            let hold = matches!(binding, Binding::PushToTalk | Binding::PushToMute);
+            hotkeys::combo(key, modifiers, hold)
+        });
         if let Some((index, logical, physical, _, _)) = pressed {
             let tail =
                 ctx.input_mut(|input| {
@@ -3414,6 +3492,57 @@ mod tests {
             assert_eq!(app.status, stopped_status);
             assert!(!app.running());
         }
+    }
+
+    #[test]
+    fn push_keys_open_and_close_the_mic_without_changing_the_mute_setting() {
+        let ctx = egui::Context::default();
+        let mut app = App::stopped(Settings::default());
+        app.engine = Some(Engine::for_test());
+        let muted = |app: &App| {
+            assert_eq!(app.meter() == overlay::Meter::Muted, app.mic_silenced());
+            app.mic_silenced()
+        };
+        // Holding a key that isn't set, or while unmuted, changes nothing.
+        app.settings.mute = true;
+        app.run_command(&ctx, Command::PushToTalk(true));
+        assert!(muted(&app) && app.params().resting());
+        app.run_command(&ctx, Command::PushToTalk(false));
+
+        app.assign_hotkey(&Binding::PushToTalk, Some("F8".into()));
+        app.assign_hotkey(&Binding::PushToMute, Some("F9".into()));
+        let bindings = app.hotkey_bindings();
+        assert!(bindings.contains(&("F8".into(), Command::PushToTalk(true))));
+        assert!(bindings.contains(&("F9".into(), Command::PushToMute(true))));
+        assert!(muted(&app) && !app.params().resting(), "ready to open");
+        app.dirty_since = None;
+        app.run_command(&ctx, Command::PushToTalk(true));
+        assert!(!muted(&app));
+        app.run_command(&ctx, Command::PushToMute(true));
+        assert!(muted(&app), "push to mute wins");
+        app.run_command(&ctx, Command::PushToMute(false));
+        assert!(!muted(&app));
+        app.run_command(&ctx, Command::PushToTalk(false));
+        assert!(muted(&app) && app.settings.mute);
+        assert!(app.dirty_since.is_none(), "nothing to save");
+
+        // Registering shortcuts again closes the mic, in case the release is lost.
+        app.run_command(&ctx, Command::PushToTalk(true));
+        assert!(!muted(&app));
+        app.release_talk();
+        assert!(muted(&app));
+
+        // Clearing a held key can't leave the mic open or shut.
+        app.run_command(&ctx, Command::PushToTalk(true));
+        app.assign_hotkey(&Binding::PushToTalk, None);
+        assert!(muted(&app) && !app.talk_held);
+        app.settings.mute = false;
+        app.run_command(&ctx, Command::PushToMute(true));
+        assert!(muted(&app));
+        app.assign_hotkey(&Binding::PushToMute, None);
+        assert!(!muted(&app));
+        app.assign_hotkey(&Binding::PushToTalk, Some("F8".into()));
+        assert!(app.hotkey_status.0.contains("Mute the mic"));
     }
 
     #[test]

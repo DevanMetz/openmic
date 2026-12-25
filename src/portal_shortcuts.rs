@@ -181,6 +181,8 @@ fn xkb_name(key: Code) -> Option<&'static str> {
 pub(crate) fn shortcut_id(command: &Command) -> Option<String> {
     Some(match command {
         Command::ToggleMute => "mute".to_owned(),
+        Command::PushToTalk(_) => "push-to-talk".to_owned(),
+        Command::PushToMute(_) => "push-to-mute".to_owned(),
         Command::ToggleBypass => "bypass".to_owned(),
         Command::StopClips => "stop-clips".to_owned(),
         Command::Dictate => "dictate".to_owned(),
@@ -194,6 +196,8 @@ pub(crate) fn shortcut_id(command: &Command) -> Option<String> {
 fn shortcut_description(command: &Command) -> String {
     match command {
         Command::ToggleMute => "Mute microphone".to_owned(),
+        Command::PushToTalk(_) => "Hold to talk while muted".to_owned(),
+        Command::PushToMute(_) => "Hold to mute microphone".to_owned(),
         Command::ToggleBypass => "Bypass processing".to_owned(),
         Command::StopClips => "Stop all clips".to_owned(),
         Command::Dictate => "Speech to text".to_owned(),

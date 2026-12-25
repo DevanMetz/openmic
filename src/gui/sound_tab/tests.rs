@@ -3266,6 +3266,7 @@ fn changed_or_removed_files_are_not_added_from_stale_import_results() {
         let mut app = App::stopped(Default::default());
         let (done, job) = crossbeam_channel::bounded(1);
         app.clip_import = Some(ClipImport {
+            pages: Default::default(),
             files: [path.clone()].into(),
             job: Some(job),
             total: 1,
@@ -3308,6 +3309,7 @@ fn pending_imports_keep_controls_responsive_and_accept_more_files_in_order() {
     let ctx = egui::Context::default();
     let (done, job) = crossbeam_channel::bounded(1);
     app.clip_import = Some(ClipImport {
+        pages: Default::default(),
         files: [first.clone(), second.clone()].into(),
         job: Some(job),
         total: 2,
@@ -3482,6 +3484,7 @@ fn soundboard_controls_fit_and_keep_focus_when_text_size_changes() {
                 let status = app.sound_status.clone();
                 let (_done, job) = crossbeam_channel::bounded(1);
                 app.clip_import = Some(ClipImport {
+                    pages: Default::default(),
                     files: [dir
                         .path()
                         .join("Field recording - extended audience applause.wav")]
@@ -3691,6 +3694,7 @@ fn focused_soundboard_pads_fit_after_height_only_resizing() {
                     app.play_clip(0, &ctx);
                     let (_done, job) = crossbeam_channel::bounded(1);
                     app.clip_import = Some(ClipImport {
+                        pages: Default::default(),
                         files: [dir
                             .path()
                             .join("Field recording - extended audience applause.wav")]
@@ -3894,6 +3898,7 @@ fn search_keeps_focus_and_query_when_background_clips_and_engine_status_change()
                 let (save_done, save_job) = crossbeam_channel::bounded(1);
                 if scene.starts_with("import") || scene == "inactive search" {
                     app.clip_import = Some(ClipImport {
+                        pages: Default::default(),
                         files: [imported.clone()].into(),
                         job: Some(job),
                         total: 1,
@@ -4112,6 +4117,7 @@ fn playback_controls_keep_focus_and_numeric_edits_during_status_changes() {
                     }
                     let (done, job) = crossbeam_channel::bounded(1);
                     let import = ClipImport {
+                        pages: Default::default(),
                         files: [imported.clone()].into(),
                         job: Some(job),
                         total: 1,
@@ -4218,6 +4224,7 @@ fn playback_controls_keep_focus_and_numeric_edits_during_status_changes() {
                         "engine stops" => app.engine = None,
                         "import starts" => {
                             app.clip_import = Some(ClipImport {
+                                pages: Default::default(),
                                 files: [imported.clone()].into(),
                                 job: None,
                                 total: 1,
@@ -4320,6 +4327,7 @@ fn cancelling_import_keeps_finished_pads_and_discards_late_results() {
     let (done, job) = crossbeam_channel::bounded(1);
     let cancel = Arc::new(AtomicBool::new(false));
     app.clip_import = Some(ClipImport {
+        pages: Default::default(),
         files: [pending.clone()].into(),
         job: Some(job),
         total: 2,
@@ -4379,6 +4387,7 @@ fn a_new_import_waits_for_cancelled_work_and_keeps_its_own_results() {
         let (done, job) = crossbeam_channel::bounded(1);
         let cancel = Arc::default();
         app.clip_import = Some(ClipImport {
+            pages: Default::default(),
             files: [old.clone()].into(),
             job: Some(job),
             cancel: Arc::clone(&cancel),
@@ -4423,6 +4432,7 @@ fn a_failed_import_worker_does_not_stall_the_rest_of_the_batch() {
     let ctx = egui::Context::default();
     let (done, job) = crossbeam_channel::bounded(1);
     app.clip_import = Some(ClipImport {
+        pages: Default::default(),
         files: [dir.path().join("failed.wav"), good.clone()].into(),
         job: Some(job),
         total: 2,
@@ -4478,6 +4488,7 @@ fn snapshot_responsive_soundboard_controls() {
                     }
                     app.play_clip(0, &egui::Context::default());
                     app.clip_import = Some(ClipImport {
+                        pages: Default::default(),
                         files: [dir
                             .path()
                             .join("Field recording - extended audience applause.wav")]
@@ -4593,6 +4604,7 @@ fn snapshot_soundboard_pads_after_resizing() {
                 }
                 app.play_clip(0, &egui::Context::default());
                 app.clip_import = Some(ClipImport {
+                    pages: Default::default(),
                     files: [dir
                         .path()
                         .join("Field recording - extended audience applause.wav")]
@@ -4697,6 +4709,7 @@ fn snapshot_clip_import() {
     let mut app = App::stopped(crate::config::Settings::default());
     app.page = super::super::Page::Soundboard;
     app.clip_import = Some(ClipImport {
+        pages: Default::default(),
         files: [
             PathBuf::from("Field recording - extended audience applause.wav"),
             PathBuf::from("airhorn.wav"),
@@ -4986,4 +4999,210 @@ fn dragging_a_pad_onto_another_moves_it_there() {
     let order: Vec<String> = app.settings.sounds.iter().map(Pad::display_name).collect();
     assert_eq!(order, ["b", "c", "a"]);
     assert!(app.dirty_since.is_some(), "the new order is saved");
+}
+
+/// Press and release the primary button on the control named `label`.
+fn click_label(app: &mut App, ctx: &egui::Context, label: &str) {
+    let output = board_frame(app, ctx, Vec::new());
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let bounds = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some(label))
+        .unwrap_or_else(|| panic!("no control named {label}"))
+        .1
+        .bounds()
+        .unwrap();
+    let pos = egui::pos2(
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    );
+    for pressed in [true, false] {
+        board_frame(
+            app,
+            ctx,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    for _ in 0..3 {
+        board_frame(app, ctx, Vec::new());
+    }
+}
+
+fn paged_app(names: &[&str]) -> (App, egui::Context) {
+    let mut app = App::stopped(Default::default());
+    app.page = super::super::Page::Soundboard;
+    app.settings.sounds = names
+        .iter()
+        .map(|name| Pad::new(format!("{name}.wav").into()))
+        .collect();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    for _ in 0..3 {
+        board_frame(&mut app, &ctx, Vec::new());
+    }
+    (app, ctx)
+}
+
+#[test]
+fn pages_group_pads_without_touching_the_rest_of_the_board() {
+    let (mut app, ctx) = paged_app(&["horn", "song", "clap"]);
+    assert!(!board(&mut app, &ctx, Vec::new()).contains(&"All pads".into()));
+
+    // Name a page in its popup and press Enter.
+    click_label(&mut app, &ctx, "New page");
+    board_frame(&mut app, &ctx, vec![egui::Event::Text("Music".into())]);
+    let enter = |pressed| egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    board_frame(&mut app, &ctx, vec![enter(true)]);
+    board_frame(&mut app, &ctx, vec![enter(false)]);
+    let music = app.settings.board_pages[0].id;
+    assert_eq!(app.settings.board_pages[0].name, "Music");
+    assert_eq!(app.settings.board_page, Some(music), "a new page opens");
+    let texts = board(&mut app, &ctx, Vec::new());
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.starts_with("This page is empty"))
+    );
+    assert!(!texts.contains(&"song".into()));
+
+    // A pad joins the page, and only that page and All pads show it.
+    app.set_pad_page(1, Some(music));
+    let texts = board(&mut app, &ctx, Vec::new());
+    assert!(texts.contains(&"song".into()) && !texts.contains(&"horn".into()));
+    click_label(&mut app, &ctx, "All pads");
+    assert_eq!(app.settings.board_page, None);
+    let texts = board(&mut app, &ctx, Vec::new());
+    for name in ["horn", "song", "clap"] {
+        assert!(texts.contains(&name.into()), "All pads shows {name}");
+    }
+    click_label(&mut app, &ctx, "Music");
+    assert_eq!(app.settings.board_page, Some(music));
+
+    // Naming an existing page shows it instead of making a twin.
+    app.page_name = " music ".into();
+    app.show_board_page(None);
+    app.add_board_page();
+    assert_eq!(app.settings.board_pages.len(), 1);
+    assert_eq!(app.board_page(), Some(music));
+
+    // Pages, and which one is open, survive a restart and older files load.
+    let saved = serde_json::to_string(&app.settings).unwrap();
+    let loaded: crate::config::Settings = serde_json::from_str(&saved).unwrap();
+    assert_eq!(loaded.board_pages, app.settings.board_pages);
+    assert_eq!(loaded.sounds, app.settings.sounds);
+    let old: Pad = serde_json::from_str(r#"{"path":"a.wav"}"#).unwrap();
+    assert_eq!(old.page, None);
+
+    // A strip pad elsewhere opens its own page.
+    app.reveal_pad(0, &ctx);
+    assert_eq!(app.board_page(), None);
+    app.show_board_page(Some(music));
+    app.reveal_pad(1, &ctx);
+    assert_eq!(app.board_page(), Some(music));
+
+    // Deleting a page keeps its pads, and its number can't adopt strays.
+    app.delete_board_page(music);
+    assert_eq!(app.settings.sounds.len(), 3);
+    assert!(app.settings.sounds.iter().all(|pad| pad.page.is_none()));
+    assert!(app.settings.board_pages.is_empty() && app.board_page().is_none());
+    app.settings.board_page = Some(9);
+    assert_eq!(
+        app.board_page(),
+        None,
+        "a missing page falls back to All pads"
+    );
+}
+
+#[test]
+fn dropping_a_pad_on_a_page_name_moves_it_there() {
+    let (mut app, ctx) = paged_app(&["horn", "song"]);
+    app.settings.board_pages = vec![
+        BoardPage {
+            id: 1,
+            name: "Games".into(),
+        },
+        BoardPage {
+            id: 2,
+            name: "Music".into(),
+        },
+    ];
+    for _ in 0..3 {
+        board_frame(&mut app, &ctx, Vec::new());
+    }
+    let output = board_frame(&mut app, &ctx, Vec::new());
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let center = |label: &str| {
+        let node = &tree.nodes.iter().find(|(_, n)| n.label() == Some(label));
+        let b = node
+            .unwrap_or_else(|| panic!("no control named {label}"))
+            .1
+            .bounds()
+            .unwrap();
+        egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+    };
+    let play = tree
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .find(|label| label.starts_with("Play") && label.contains("song"))
+        .expect("the pad's play button")
+        .to_owned();
+    let (from, to) = (center(&play), center("Music"));
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    board_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::PointerMoved(from), button(from, true)],
+    );
+    for step in 1..=4 {
+        let pos = from + (to - from) * (step as f32 / 4.0);
+        board_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+    }
+    board_frame(&mut app, &ctx, vec![button(to, false)]);
+    let pages: Vec<_> = app.settings.sounds.iter().map(|pad| pad.page).collect();
+    assert_eq!(pages, [None, Some(2)]);
+    assert_eq!(
+        app.settings.board_page, None,
+        "dropping doesn't switch pages"
+    );
+    assert!(app.dirty_since.is_some());
+}
+
+#[test]
+fn imported_files_land_on_the_page_they_were_dropped_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["one", "two"].map(|name| wav(dir.path(), name, 0.05));
+    let (mut app, ctx) = paged_app(&["horn"]);
+    app.settings.board_pages = vec![BoardPage {
+        id: 4,
+        name: "Memes".into(),
+    }];
+    app.show_board_page(Some(4));
+    app.import_sounds(files[..1].to_vec(), &ctx);
+    // Switching pages while it decodes doesn't redirect it.
+    app.show_board_page(None);
+    app.import_sounds(files[1..].to_vec(), &ctx);
+    finish_import(&mut app, &ctx);
+    let pages: Vec<_> = app.settings.sounds.iter().map(|pad| pad.page).collect();
+    assert_eq!(pages, [None, Some(4), None]);
 }

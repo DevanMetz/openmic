@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::default_mic::SavedDefaults;
 use crate::dictation::SpeechModel;
 use crate::dsp::effects::VoiceEffects;
+use crate::dsp::loudness::LEVEL_TARGET_DB;
 use crate::dsp::{HIGHPASS_HZ, Model, VOICE_THRESHOLD};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -33,6 +34,9 @@ pub struct Settings {
     pub highpass_hz: f32,
     pub voice_gate: bool,
     pub voice_threshold: f32,
+    /// Keep speech near `level_target_db` automatically.
+    pub level_voice: bool,
+    pub level_target_db: f32,
     pub effects: VoiceEffects,
     pub ai_model: Option<PathBuf>,
     pub hidden_voices: Vec<PathBuf>,
@@ -50,6 +54,12 @@ pub struct Settings {
     pub overlap_clips: bool,
     /// Lower the soundboard while the microphone picks up speech.
     pub duck_clips: bool,
+    /// Play every clip at a similar loudness.
+    pub match_clips: bool,
+    /// Soundboard pages, in tab order. Pads name theirs by id.
+    pub board_pages: Vec<BoardPage>,
+    /// The page being shown (`None`: every pad).
+    pub board_page: Option<u32>,
     pub large_pads: bool,
     pub start_with_windows: bool,
     pub auto_start: bool,
@@ -112,6 +122,8 @@ impl Default for Settings {
             highpass_hz: p.highpass_hz,
             voice_gate: p.voice_gate,
             voice_threshold: p.voice_threshold,
+            level_voice: p.level_voice,
+            level_target_db: p.level_target_db,
             effects: p.effects,
             ai_model: None,
             hidden_voices: Vec::new(),
@@ -126,6 +138,9 @@ impl Default for Settings {
             sounds: Vec::new(),
             overlap_clips: false,
             duck_clips: false,
+            match_clips: false,
+            board_pages: Vec::new(),
+            board_page: None,
             large_pads: false,
             start_with_windows: false,
             auto_start: true,
@@ -170,6 +185,13 @@ pub struct Setup {
     pub dismissed: bool,
 }
 
+/// A named part of the soundboard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardPage {
+    pub id: u32,
+    pub name: String,
+}
+
 /// Saved per file so the color follows a pad when it moves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -203,6 +225,8 @@ pub struct Pad {
     /// Shown on the collapsed strip.
     pub starred: bool,
     pub color: PadColor,
+    /// The soundboard page it is on, if any. "All pads" shows every pad.
+    pub page: Option<u32>,
 }
 
 impl Pad {
@@ -217,6 +241,7 @@ impl Pad {
             looping: false,
             starred: false,
             color: PadColor::default(),
+            page: None,
         }
     }
 
@@ -259,6 +284,8 @@ enum PadRepr {
         starred: bool,
         #[serde(default)]
         color: PadColor,
+        #[serde(default)]
+        page: Option<u32>,
     },
 }
 
@@ -280,6 +307,7 @@ impl From<PadRepr> for Pad {
                 looping,
                 starred,
                 color,
+                page,
             } => Pad {
                 path,
                 name,
@@ -290,6 +318,7 @@ impl From<PadRepr> for Pad {
                 looping,
                 starred,
                 color,
+                page,
             },
         }
     }
@@ -300,6 +329,10 @@ impl From<PadRepr> for Pad {
 #[serde(default)]
 pub struct Hotkeys {
     pub mute: Option<String>,
+    /// Opens a muted microphone while held.
+    pub push_to_talk: Option<String>,
+    /// Silences the microphone while held.
+    pub push_to_mute: Option<String>,
     pub bypass: Option<String>,
     pub stop_clips: Option<String>,
     /// Speech to text into the focused app.
@@ -321,6 +354,8 @@ pub struct Processing {
     pub highpass_hz: f32,
     pub voice_gate: bool,
     pub voice_threshold: f32,
+    pub level_voice: bool,
+    pub level_target_db: f32,
 }
 
 impl Default for Processing {
@@ -337,6 +372,8 @@ impl Default for Processing {
             highpass_hz: HIGHPASS_HZ,
             voice_gate: true,
             voice_threshold: VOICE_THRESHOLD,
+            level_voice: false,
+            level_target_db: LEVEL_TARGET_DB,
         }
     }
 }
@@ -350,6 +387,7 @@ impl Processing {
             ("gate_threshold_db", self.gate_threshold_db),
             ("highpass_hz", self.highpass_hz),
             ("voice_threshold", self.voice_threshold),
+            ("level_target_db", self.level_target_db),
             ("effects.mix", self.effects.mix),
         ])
     }
@@ -430,6 +468,8 @@ impl Settings {
             highpass_hz: self.highpass_hz,
             voice_gate: self.voice_gate,
             voice_threshold: self.voice_threshold,
+            level_voice: self.level_voice,
+            level_target_db: self.level_target_db,
         }
     }
 
@@ -445,6 +485,8 @@ impl Settings {
         self.highpass_hz = p.highpass_hz;
         self.voice_gate = p.voice_gate;
         self.voice_threshold = p.voice_threshold;
+        self.level_voice = p.level_voice;
+        self.level_target_db = p.level_target_db;
     }
 }
 

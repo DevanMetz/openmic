@@ -16,9 +16,9 @@ use crossbeam_queue::ArrayQueue;
 use parking_lot::Mutex;
 
 use crate::denoise::{Cleaner, ModelState};
+use crate::dsp::loudness::Limiter;
 use crate::dsp::{
     Clip, ClipProgress, DUCK_HOLD_FRAMES, DUCK_HOLD_FRAMES_AI, Ducker, FRAME, Mixer, Params, SR,
-    VOICE_THRESHOLD,
 };
 use crate::resample::Resampler;
 
@@ -680,7 +680,7 @@ impl Engine {
         let stats = Arc::new(Stats::default());
         stats
             .voice
-            .store(voice.map(|source| crate::ai_voice::Route::start(source, params.mute)));
+            .store(voice.map(|source| crate::ai_voice::Route::start(source, params.resting())));
         let mixer = Arc::new(Mutex::new(Mixer::default()));
         let params = Arc::new(ArcSwap::from_pointee(params));
 
@@ -752,7 +752,7 @@ impl Engine {
     pub fn set_voice(&self, source: Option<crate::ai_voice::Selection>) {
         self.stats
             .voice
-            .store(source.map(|s| crate::ai_voice::Route::start(s, self.params.load().mute)));
+            .store(source.map(|s| crate::ai_voice::Route::start(s, self.params.load().resting())));
     }
 
     pub fn update_voice(&self, pass: bool, pitch: i32) {
@@ -765,7 +765,8 @@ impl Engine {
     }
 
     pub fn set_params(&self, p: Params) {
-        if p.mute != self.params.load().mute
+        let old = self.params.load();
+        if (p.mute, p.resting()) != (old.mute, old.resting())
             && let Some(v) = self.stats.voice.load_full()
         {
             use crate::ai_voice::Route;
@@ -773,7 +774,7 @@ impl Engine {
                 Route::Native(stream) => stream.invalidate(),
                 Route::Server(server) => self.stats.voice.store(Some(Route::start(
                     crate::ai_voice::Selection::Server(server.port),
-                    p.mute,
+                    p.resting(),
                 ))),
             }
         }
@@ -967,6 +968,8 @@ fn process_loop(
 ) -> Result<()> {
     let mut cleaner = Cleaner::new();
     let mut ducker = Ducker::default();
+    let mut limiter = Limiter::default();
+    let mut monitor_limiter = Limiter::default();
     let mut in_res = Resampler::new(mic_rate, SR);
     let mut scratch = [0.0f32; FRAME];
     // Mic samples one 48 kHz frame needs, plus the resampler's lookahead.
@@ -1014,7 +1017,11 @@ fn process_loop(
         let (mut z, prob) = cleaner.process(&x, &p);
         let mut duck_hold = DUCK_HOLD_FRAMES;
         if let Some(v) = stats.voice.load().as_ref() {
-            v.process(&mut z, p.mute);
+            // Voice models expect audio within full scale.
+            for s in &mut z {
+                *s = s.clamp(-1.0, 1.0);
+            }
+            v.process(&mut z, p.resting());
             duck_hold = DUCK_HOLD_FRAMES_AI;
         }
         let (voice_gate, level_gate) = cleaner.gate_gains(&p);
@@ -1033,7 +1040,7 @@ fn process_loop(
             }
             history.push_back(frame);
         }
-        set_f32(&stats.mic_peak, peak(&z));
+        set_f32(&stats.mic_peak, peak(&z).min(1.0));
         let mut monitor_mix = if p.monitor_on { z } else { [0.0; FRAME] };
         mixer.lock().mix_with_monitor(
             &mut z,
@@ -1041,7 +1048,9 @@ fn process_loop(
             p.sound_gain,
             p.clip_monitor_gain,
             duck,
+            p.match_clips,
         );
+        limiter.process(&mut z);
         set_f32(&stats.prob, prob);
         stats
             .model
@@ -1053,8 +1062,8 @@ fn process_loop(
             && let Some(mut slot) = mon.and_then(Mutex::try_lock)
             && let Some(mon) = slot.as_mut()
         {
-            let gained =
-                monitor_mix.map(|s| (s.clamp(-1.0, 1.0) * p.monitor_gain).clamp(-1.0, 1.0));
+            monitor_limiter.process(&mut monitor_mix);
+            let gained = monitor_mix.map(|s| (s * p.monitor_gain).clamp(-1.0, 1.0));
             mon.send(&gained, &mut scratch);
         }
     }
@@ -1063,12 +1072,7 @@ fn process_loop(
 /// Whether others can hear speech from the microphone in this frame. The voice
 /// gate's own threshold applies while it is on, so clips dip exactly when it opens.
 fn is_talking(p: &Params, prob: f32, level_gate: f32) -> bool {
-    let threshold = if p.voice_gate && !p.bypass {
-        p.voice_threshold
-    } else {
-        VOICE_THRESHOLD
-    };
-    !p.mute && level_gate > 0.5 && prob >= threshold
+    !p.silenced() && level_gate > 0.5 && prob >= p.speech_threshold()
 }
 
 /// Drop the oldest mic samples once the backlog passes

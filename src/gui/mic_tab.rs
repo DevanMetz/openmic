@@ -321,7 +321,7 @@ impl App {
                             "Pass-through · conversion paused",
                         );
                     }
-                    if self.settings.mute {
+                    if self.mic_silenced() {
                         ui.label("Mic muted");
                     } else if let Some(status) = self.engine.as_ref().and_then(Engine::voice_status)
                     {

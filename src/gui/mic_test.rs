@@ -86,12 +86,16 @@ impl App {
         // keep them fixed so changing them does not invalidate its cache.
         Params {
             mute: false,
+            push_to_talk: false,
+            talk_held: false,
+            mute_held: false,
             monitor_on: false,
             monitor_clips: false,
             monitor_gain: 1.0,
             sound_gain: 1.0,
             clip_monitor_gain: 1.0,
             duck_clips: false,
+            match_clips: false,
             ..self.params()
         }
     }

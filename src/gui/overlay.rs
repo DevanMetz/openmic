@@ -167,7 +167,7 @@ impl App {
             None => Meter::Stopped {
                 muted: self.settings.mute,
             },
-            Some(_) if self.settings.mute => Meter::Muted,
+            Some(_) if self.mic_silenced() => Meter::Muted,
             Some(engine) => Meter::Live(to_db(engine.stats().mic_peak)),
         }
     }

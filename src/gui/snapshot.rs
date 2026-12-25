@@ -929,11 +929,12 @@ fn snapshot_voice_page() {
         app.outputs = vec![app.settings.output.clone()];
         app.settings.setup.discord = true;
         app.settings.setup.tested = true;
+        app.settings.level_voice = dark;
         app.demo_frames = demo_frames();
         let path = snapshot(
             &mut app,
             &format!("voice-{theme}"),
-            egui::vec2(760.0, 880.0),
+            egui::vec2(760.0, 1320.0),
             1.5,
             dark,
         );
@@ -986,7 +987,17 @@ fn snapshot_pages() {
             ..Settings::default()
         });
         app.page = page;
+        if page == super::Page::Settings {
+            app.settings.hotkeys.mute = Some("Ctrl+Alt+M".into());
+            app.settings.hotkeys.push_to_talk = Some("F8".into());
+        }
         if page == super::Page::Soundboard {
+            app.settings.board_pages = [(1, "Games"), (2, "Music"), (3, "Memes")]
+                .map(|(id, name)| crate::config::BoardPage {
+                    id,
+                    name: name.into(),
+                })
+                .into();
             app.settings.output = "CABLE Input (VB-Audio Virtual Cable)".into();
             app.engine = Some(crate::engine::Engine::for_test());
             let playing = super::clip_key(&app.settings.sounds[0].path);

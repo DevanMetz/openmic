@@ -6,6 +6,7 @@ use anyhow::{Result, anyhow};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 
 use crate::dsp::effects::EffectChain;
+use crate::dsp::loudness::{Leveler, Limiter, PushGate};
 use crate::dsp::{FRAME, HIGHPASS_HZ, HighPass, Model, Params, VoiceGate, apply_processing};
 
 /// What the cleaner is actually running, for the GUI.
@@ -45,7 +46,8 @@ const VAD_WARMUP_FRAMES: u32 = 20; // 200 ms
 /// The full voice chain for one 10 ms frame:
 /// input gain -> high-pass -> RNNoise (always: it is the voice detector)
 /// -> DeepFilterNet when selected -> blend/level gate/output gain -> voice gate
-/// -> voice effects. Soundboard mixing happens separately in the engine.
+/// -> voice leveling -> push-to-talk -> voice effects. Soundboard mixing and
+/// peak limiting happen separately in the engine.
 pub struct Cleaner {
     effects: EffectChain,
     rnn: rnn::Denoiser,
@@ -56,6 +58,9 @@ pub struct Cleaner {
     dry_history: [[f32; FRAME]; RNNOISE_DELAY_FRAMES],
     level_gate: f32,
     voice_gate: VoiceGate,
+    leveler: Leveler,
+    push_gate: PushGate,
+    was_muted: bool,
     frames_seen: u32,
     last_mode: Option<(bool, bool, Model)>,
 }
@@ -72,6 +77,9 @@ impl Cleaner {
             dry_history: [[0.0; FRAME]; RNNOISE_DELAY_FRAMES],
             level_gate: 1.0,
             voice_gate: VoiceGate::default(),
+            leveler: Leveler::default(),
+            push_gate: PushGate::new(false),
+            was_muted: false,
             frames_seen: 0,
             last_mode: None,
         }
@@ -94,7 +102,7 @@ impl Cleaner {
                 ModelState::DeepFilter
             }
             Model::DeepFilter if self.deep_failed => ModelState::DeepFilterFailed,
-            Model::DeepFilter if p.mute || p.bypass => ModelState::Deferred,
+            Model::DeepFilter if p.resting() || p.bypass => ModelState::Deferred,
             Model::DeepFilter => ModelState::DeepFilterLoading,
         }
     }
@@ -103,14 +111,16 @@ impl Cleaner {
     pub fn process(&mut self, mic: &[f32; FRAME], p: &Params) -> ([f32; FRAME], f32) {
         // A delayed frame belongs to the mode in which it was captured.
         // Reset on an edge only. Keep monitoring voice probability while muted.
-        let mode = (p.mute, p.bypass, p.model);
-        if self
-            .last_mode
-            .replace(mode)
-            .is_some_and(|previous| previous != mode)
-        {
-            self.highpass = HighPass::new(p.highpass_hz);
+        let mode = (p.resting(), p.bypass, p.model);
+        let previous = self.last_mode.replace(mode);
+        if previous != Some(mode) || p.mute && !self.was_muted {
+            // The Mute button also cuts echoes; push-to-talk lets them ring out.
             self.effects.reset();
+            self.push_gate = PushGate::new(p.silenced());
+        }
+        self.was_muted = p.mute;
+        if previous.is_some_and(|previous| previous != mode) {
+            self.highpass = HighPass::new(p.highpass_hz);
             self.dry_history.fill([0.0; FRAME]);
             self.level_gate = 1.0;
             self.voice_gate.reset();
@@ -118,7 +128,7 @@ impl Cleaner {
             self.frames_seen = 0;
             // The worker owns both recurrent state and pending replies. Disconnect
             // it without waiting on the audio thread. RNNoise covers the new load.
-            if p.mute || p.bypass || p.model != Model::DeepFilter {
+            if p.resting() || p.bypass || p.model != Model::DeepFilter {
                 self.deep = None;
             }
         }
@@ -145,12 +155,24 @@ impl Cleaner {
 
         // Skip DeepFilterNet inference while bypassed or muted: its output
         // would be discarded, while RNNoise stays active for live VAD feedback.
-        let deep_out = if p.model == Model::DeepFilter && !p.bypass && !p.mute {
+        let deep_out = if p.model == Model::DeepFilter && !p.bypass && !p.resting() {
             self.deep_filter(&dry, p.strength)
         } else {
             None
         };
 
+        // Leveling aims for a fixed loudness, so the output gain comes after it.
+        let leveling = !p.bypass && (p.level_target_db.is_some() || !self.leveler.is_neutral());
+        let output_gain = p.output_gain;
+        let p = &Params {
+            output_gain: if leveling { 1.0 } else { output_gain },
+            ..*p
+        };
+        let delay = match &deep_out {
+            Some(_) => DEEP_DELAY_FRAMES,
+            None if p.bypass => 0,
+            None => RNNOISE_DELAY_FRAMES,
+        };
         let mut z = match deep_out {
             // DeepFilterNet applies strength itself (time-aligned); the dry
             // input is only used by bypass and the level gate.
@@ -180,7 +202,17 @@ impl Cleaner {
         } else {
             self.voice_gate.reset();
         }
-        if !p.mute && !p.bypass {
+        if leveling {
+            let speaking = self.frames_seen == VAD_WARMUP_FRAMES
+                && prob >= p.speech_threshold()
+                && self.level_gate > 0.5;
+            self.leveler.process(&mut z, p.level_target_db, speaking);
+            for s in &mut z {
+                *s *= output_gain;
+            }
+        }
+        self.push_gate.process(&mut z, p.silenced(), delay);
+        if !p.resting() && !p.bypass {
             self.effects.process(&mut z, p.effects);
         }
         (z, prob)
@@ -245,6 +277,7 @@ impl Cleaner {
             out.extend_from_slice(&cleaner.process(&frame, p).0);
         }
         out.truncate(samples.len());
+        Limiter::process_recording(&mut out);
         (out, cleaner.state(p))
     }
 }

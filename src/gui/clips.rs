@@ -63,13 +63,26 @@ impl CachedClip {
                     .fold(0.0f32, |peak, sample| peak.max(sample.abs())),
             );
         }
+        let loudness =
+            dsp::loudness::Loudness::measure(&samples, || cancel.load(Ordering::Relaxed))
+                .context("Clip load cancelled")?;
         Ok(Self {
             samples: Arc::new(samples),
+            loudness,
             peaks: Arc::new(peaks),
             bytes: metadata.len(),
             modified: metadata.modified().ok(),
             last_used: 0,
         })
+    }
+
+    /// The clip `pad` plays: its trim, volume, looping and matched loudness.
+    fn playable(&self, pad: &Pad) -> Clip {
+        let mut clip = Clip::new(clip_key(&pad.path), Arc::clone(&self.samples), pad.volume)
+            .with_trim(pad.start, pad.end);
+        clip.looping = pad.looping;
+        clip.match_gain = self.loudness.match_gain(pad.start, pad.end);
+        clip
     }
 
     /// A queued decode must still describe the file when the UI accepts it.
@@ -153,7 +166,10 @@ impl App {
         let Some(cached) = self.clip_cache.get(&pad.path) else {
             return;
         };
-        let gain = pad.volume * self.settings.sound_volume * self.settings.monitor_volume;
+        let mut gain = pad.volume * self.settings.sound_volume * self.settings.monitor_volume;
+        if self.settings.match_clips {
+            gain *= cached.loudness.match_gain(pad.start, pad.end);
+        }
         let clip = Clip::new(clip_key(&pad.path), Arc::clone(&cached.samples), gain)
             .with_trim(pad.start, pad.end);
         self.trim_preview = Some(
@@ -323,22 +339,16 @@ impl App {
         if self.clip_loading(&pad.path) {
             return; // repeated hotkeys reuse the same pending load
         }
-        if let Some(samples) = self
-            .cached_clip(&pad.path)
-            .map(|clip| Arc::clone(&clip.samples))
-        {
-            self.play_decoded_clip(&pad, &samples);
+        if let Some(clip) = self.cached_clip(&pad.path).map(|clip| clip.playable(&pad)) {
+            self.play_decoded_clip(&pad, clip);
             return;
         }
         self.queue_clip(&pad.path, true);
         self.poll_clip_loads(ctx);
     }
 
-    fn play_decoded_clip(&mut self, pad: &Pad, samples: &Arc<Vec<f32>>) {
+    fn play_decoded_clip(&mut self, pad: &Pad, clip: Clip) {
         let Some(engine) = &self.engine else { return };
-        let mut clip = Clip::new(clip_key(&pad.path), Arc::clone(samples), pad.volume)
-            .with_trim(pad.start, pad.end);
-        clip.looping = pad.looping;
         if clip.samples().is_empty() {
             self.sound_status = (
                 format!(
@@ -397,17 +407,16 @@ impl App {
                 });
                 match result {
                     Ok(clip) => {
-                        let samples = Arc::clone(&clip.samples);
+                        let pad = self
+                            .settings
+                            .sounds
+                            .iter()
+                            .find(|pad| request.play && pad.path == request.path)
+                            .cloned();
+                        let play = pad.map(|pad| (clip.playable(&pad), pad));
                         self.cache_clip(request.path.clone(), clip);
-                        if request.play
-                            && let Some(pad) = self
-                                .settings
-                                .sounds
-                                .iter()
-                                .find(|pad| pad.path == request.path)
-                                .cloned()
-                        {
-                            self.play_decoded_clip(&pad, &samples);
+                        if let Some((clip, pad)) = play {
+                            self.play_decoded_clip(&pad, clip);
                         }
                     }
                     Err(error) => self.clip_load_failed(&request, &error),
