@@ -262,6 +262,7 @@ mod tests {
         for kind in ["Beatrice_v2", "RVC"] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
+            let (respond, submitted) = bounded(1);
             let server = std::thread::spawn(move || {
                 for path in [
                     "configuration-manager/configuration",
@@ -300,6 +301,8 @@ mod tests {
                             &data[i..i + FRAME * 8],
                             0.25f32.to_le_bytes().repeat(FRAME * 2)
                         );
+                        // Both input callbacks must observe an empty output queue.
+                        submitted.recv_timeout(Duration::from_secs(2)).unwrap();
                         (-0.75f32).to_le_bytes().repeat(FRAME * 2)
                     };
                     write!(
@@ -317,8 +320,16 @@ mod tests {
                 voice.process(&mut frame, false);
                 assert_eq!(frame, [0.; FRAME]);
             }
-            let audio = voice.output.recv_timeout(Duration::from_secs(3));
-            assert_eq!(audio, Ok([-0.75; FRAME]), "{}", voice.status());
+            respond.send(()).unwrap();
+            // The worker sends two separate frames. Receiving the first doesn't
+            // guarantee the second is ready for the nonblocking audio callback.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while voice.output.len() < 2 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(voice.output.len(), 2, "{kind}: {}", voice.status());
+            let audio = voice.output.try_recv().unwrap();
+            assert_eq!(audio, [-0.75; FRAME], "{}", voice.status());
             let mut frame = [0.25; FRAME];
             voice.process(&mut frame, false);
             assert_eq!(frame, [-0.75; FRAME]);
