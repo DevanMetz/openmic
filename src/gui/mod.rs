@@ -227,9 +227,11 @@ pub struct App {
     /// The soundboard's search text.
     pad_filter: String,
     pad_view: sound_tab::PadView,
+    /// Session-only removal history. Keep pad settings, never decoded audio.
+    removed_pads: VecDeque<(usize, config::Pad)>,
     /// Text in the page menus: a new page's name, or a rename in progress.
     page_name: String,
-    /// A strip pad to reveal and focus when the board next draws.
+    /// A pad to reveal and focus when the board next draws.
     pad_to_reveal: Option<PathBuf>,
     /// A clip name being edited, separate from its saved display name.
     renaming_pad: Option<sound_tab::PadRename>,
@@ -438,6 +440,7 @@ impl App {
             pad_durations: durations::Durations::default(),
             pad_filter: String::new(),
             pad_view: sound_tab::PadView::All,
+            removed_pads: VecDeque::new(),
             page_name: String::new(),
             pad_to_reveal: None,
             renaming_pad: None,
@@ -1281,6 +1284,10 @@ impl App {
         if self.capturing.is_some() || self.settings.load_error.is_some() {
             return hotkeys.matches(std::iter::empty());
         }
+        hotkeys.matches(self.configured_shortcuts())
+    }
+
+    fn configured_shortcuts(&self) -> impl Iterator<Item = (&str, Option<&Path>, u8)> {
         let h = &self.settings.hotkeys;
         let globals = [
             (h.mute.as_deref(), 0u8),
@@ -1297,7 +1304,7 @@ impl App {
             .sounds
             .iter()
             .filter_map(|pad| Some((pad.hotkey.as_deref()?, Some(pad.path.as_path()), 4u8)));
-        hotkeys.matches(globals.chain(pads))
+        globals.chain(pads)
     }
 
     fn sync_hotkeys(&mut self, ctx: &egui::Context) {

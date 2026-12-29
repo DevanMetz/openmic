@@ -677,6 +677,7 @@ fn recording_failure(stage: &str) -> (App, Option<crossbeam_channel::Sender<()>>
         app.recording_save = Some(RecordingSave {
             job,
             add_to_board: false,
+            page: None,
         });
         done.send(Err(error)).unwrap();
         app.poll_recording_save(&egui::Context::default());
@@ -1358,6 +1359,7 @@ fn recording_name_has_an_accessible_label_and_preserves_the_take_while_editing()
                     app.recording_save = Some(RecordingSave {
                         job,
                         add_to_board: false,
+                        page: None,
                     });
                 }
                 let ctx = egui::Context::default();
@@ -2642,6 +2644,7 @@ fn disconnected_recording_saves_return_focus_to_the_name_for_retry() {
             app.recording_save = Some(RecordingSave {
                 job,
                 add_to_board: false,
+                page: None,
             });
             app.record_status = ("Saving recording…".into(), CYAN);
             let ctx = egui::Context::default();
@@ -3017,6 +3020,9 @@ fn failed_background_recording_saves_keep_the_take_for_retry() {
 #[test]
 fn recording_pads_are_added_only_after_the_background_save_succeeds() {
     let mut app = App::stopped(crate::config::Settings::default());
+    app.page_name = "Takes".into();
+    app.add_board_page();
+    let destination = app.board_page();
     app.take = Recorder::from_samples_for_test(&[0.25; 480])
         .finish()
         .unwrap()
@@ -3027,9 +3033,12 @@ fn recording_pads_are_added_only_after_the_background_save_succeeds() {
         &egui::Context::default(),
     );
     assert!(app.recording_save.is_some() && app.settings.sounds.is_empty());
+    app.show_board_page(None);
     finish_recording_save(&mut app);
     assert!(app.take.is_none());
     assert_eq!(app.settings.sounds.len(), 1);
+    assert_eq!(app.settings.sounds[0].page, destination);
+    assert_eq!(app.board_page(), None, "saving must not switch the view");
     let path = &app.settings.sounds[0].path;
     assert_eq!(crate::decode::load_clip(path).unwrap().len(), 240);
     assert!(app.pad_filter.is_empty() && app.dirty_since.is_some());
@@ -3055,6 +3064,7 @@ fn pending_recording_saves_protect_the_take_and_wait_before_quitting() {
         app.recording_save = Some(RecordingSave {
             job,
             add_to_board: false,
+            page: None,
         });
         let ctx = egui::Context::default();
         let click = |app: &mut App, label| {
@@ -3134,6 +3144,7 @@ fn snapshot_recording_save() {
     app.recording_save = Some(RecordingSave {
         job,
         add_to_board: false,
+        page: None,
     });
     app.record_status = ("Saving recording…".into(), CYAN);
     for quitting in [false, true] {
@@ -3914,6 +3925,7 @@ fn search_keeps_focus_and_query_when_background_clips_and_engine_status_change()
                     app.recording_save = Some(RecordingSave {
                         job: save_job,
                         add_to_board: true,
+                        page: None,
                     });
                 }
                 let ctx = egui::Context::default();
@@ -5186,6 +5198,21 @@ fn dropping_a_pad_on_a_page_name_moves_it_there() {
         "dropping doesn't switch pages"
     );
     assert!(app.dirty_since.is_some());
+
+    // Use the same drag gesture to take the pad back off its page.
+    let to = center("Unassigned");
+    board_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::PointerMoved(from), button(from, true)],
+    );
+    for step in 1..=4 {
+        let pos = from + (to - from) * (step as f32 / 4.0);
+        board_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+    }
+    board_frame(&mut app, &ctx, vec![button(to, false)]);
+    assert_eq!(app.settings.sounds[1].page, None);
+    assert!(!app.showing_unassigned(), "dropping keeps the current view");
 }
 
 #[test]
@@ -5205,4 +5232,318 @@ fn imported_files_land_on_the_page_they_were_dropped_on() {
     finish_import(&mut app, &ctx);
     let pages: Vec<_> = app.settings.sounds.iter().map(|pad| pad.page).collect();
     assert_eq!(pages, [None, Some(4), None]);
+}
+
+#[test]
+fn empty_boards_accept_pages_and_preserve_legacy_page_names() {
+    let (mut app, ctx) = paged_app(&[]);
+    click_label(&mut app, &ctx, "New page");
+    board_frame(&mut app, &ctx, vec![egui::Event::Text("Music".into())]);
+    click_label(&mut app, &ctx, "Create");
+    assert_eq!(app.settings.board_pages[0].name, "Music");
+    assert_eq!(app.board_page(), Some(1));
+    app.settings.board_pages.push(BoardPage {
+        id: 2,
+        name: "Unassigned".into(),
+    });
+    click_label(&mut app, &ctx, "Unassigned (page)");
+    assert_eq!(app.board_page(), Some(2));
+    click_label(&mut app, &ctx, "Unassigned");
+    assert!(app.showing_unassigned());
+    assert_eq!(app.settings.board_pages[1].name, "Unassigned");
+    click_label(&mut app, &ctx, "New page");
+    board_frame(&mut app, &ctx, vec![egui::Event::Text(" ALL PADS ".into())]);
+    assert!(board(&mut app, &ctx, vec![]).contains(&"That name is in use. Choose another.".into()));
+    assert_eq!(app.settings.board_pages.len(), 2);
+}
+
+#[test]
+fn unassigned_pads_combine_with_search_strip_and_saved_pages() {
+    let (mut app, ctx) = paged_app(&["horn", "song", "chord"]);
+    app.page_name = "Music".into();
+    app.add_board_page();
+    let music = app.board_page();
+    app.set_pad_page(1, music);
+    app.settings.sounds[0].starred = true;
+    app.settings.sounds[1].starred = true;
+    click_label(&mut app, &ctx, "Unassigned");
+    assert!(app.showing_unassigned());
+    let texts = board(&mut app, &ctx, vec![]);
+    assert!(texts.contains(&"horn".into()) && texts.contains(&"chord".into()));
+    assert!(!texts.contains(&"song".into()));
+    click_label(&mut app, &ctx, "On strip");
+    let texts = board(&mut app, &ctx, vec![]);
+    assert!(texts.contains(&"horn".into()) && !texts.contains(&"chord".into()));
+    app.pad_filter = "song".into();
+    assert!(board(&mut app, &ctx, vec![]).contains(&"No clips match this search.".into()));
+    let mut saved = serde_json::to_value(&app.settings).unwrap();
+    assert!(App::stopped(serde_json::from_value(saved.clone()).unwrap()).showing_unassigned());
+    saved.as_object_mut().unwrap().remove("board_unassigned");
+    let old = App::stopped(serde_json::from_value(saved).unwrap());
+    assert!(!old.showing_unassigned() && old.pad_matches(&old.settings.sounds[1], ""));
+    app.reveal_pad(1, &ctx);
+    assert_eq!(app.board_page(), music);
+    assert!(!app.showing_unassigned() && app.pad_filter.is_empty());
+    assert!(app.pad_matches(&app.settings.sounds[1], ""));
+}
+
+#[test]
+fn deleted_pages_cannot_adopt_queued_clips_recordings_or_undo() {
+    let (mut app, ctx) = paged_app(&["horn"]);
+    app.page_name = "Old".into();
+    app.add_board_page();
+    let old = app.board_page();
+    app.set_pad_page(0, old);
+    app.remove_clip(0);
+    let dir = tempfile::tempdir().unwrap();
+    let clip = wav(dir.path(), "import.wav", 0.1);
+    app.import_sounds(vec![clip], &ctx);
+    let (done, job) = crossbeam_channel::bounded(1);
+    app.recording_save = Some(RecordingSave {
+        job,
+        add_to_board: true,
+        page: old,
+    });
+    app.delete_board_page(old.unwrap());
+    app.page_name = "Replacement".into();
+    app.add_board_page();
+    assert_eq!(app.board_page(), old, "exercise reuse of the deleted ID");
+    done.send(Ok(wav(dir.path(), "recording.wav", 0.1)))
+        .unwrap();
+    finish_recording_save(&mut app);
+    finish_import(&mut app, &ctx);
+    assert_eq!(app.board_page(), old);
+    app.undo_pad_removal(&ctx);
+    assert_eq!(app.settings.sounds.len(), 3);
+    assert!(app.settings.sounds.iter().all(|pad| pad.page.is_none()));
+    assert_eq!(app.board_page(), None, "restored pad should be visible");
+}
+
+#[test]
+fn requeuing_the_same_file_after_cancel_uses_its_new_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = wav(dir.path(), "retry.wav", 0.1);
+    let (mut app, ctx) = paged_app(&["horn"]);
+    app.page_name = "Old".into();
+    app.add_board_page();
+    app.import_sounds(vec![clip.clone()], &ctx);
+    app.cancel_clip_import();
+    app.show_board_page(None);
+    app.import_sounds(vec![clip.clone()], &ctx);
+    finish_import(&mut app, &ctx);
+    assert_eq!(app.settings.sounds[1], Pad::new(clip.clone()));
+    app.remove_clip(1);
+    app.import_sounds(vec![clip], &ctx);
+    finish_import(&mut app, &ctx);
+    assert!(
+        app.removed_pads.is_empty(),
+        "re-import retires the old undo entry"
+    );
+    assert_eq!(app.settings.sounds.len(), 2);
+}
+
+#[test]
+fn undo_history_is_bounded_and_only_restored_pads_are_saved() {
+    let ctx = egui::Context::default();
+    let mut app = App::stopped(Default::default());
+    app.settings.sounds = (0..21)
+        .map(|i| Pad::new(format!("clip-{i}.wav").into()))
+        .collect();
+    let expected = app.settings.sounds[1..].to_vec();
+    for _ in 0..21 {
+        app.remove_clip(0);
+    }
+    let saved = serde_json::to_string(&app.settings).unwrap();
+    assert!(!saved.contains("clip-"));
+    for _ in 0..21 {
+        app.undo_pad_removal(&ctx);
+    }
+    assert_eq!(app.settings.sounds, expected);
+    let saved: crate::config::Settings =
+        serde_json::from_value(serde_json::to_value(&app.settings).unwrap()).unwrap();
+    assert_eq!(saved.sounds, expected);
+}
+
+#[test]
+fn undo_restores_pad_edits_and_focus_without_restarting_audio() {
+    let (mut app, ctx) = paged_app(&["first", "loop", "last"]);
+    app.page_name = "Music".into();
+    app.add_board_page();
+    let music = app.board_page();
+    app.settings.sounds[1] = Pad {
+        name: Some("Intro".into()),
+        color: PadColor::Violet,
+        starred: true,
+        looping: true,
+        volume: 1.25,
+        start: 0.1,
+        end: Some(0.5),
+        page: music,
+        hotkey: Some("Ctrl+Alt+I".into()),
+        ..Pad::new("loop.wav".into())
+    };
+    let before = app.settings.sounds.clone();
+    app.engine = Some(crate::engine::Engine::for_test());
+    for pad in &before[..2] {
+        let clip = crate::dsp::Clip::new(clip_key(&pad.path), Arc::new(vec![0.1; 48000]), 1.);
+        app.engine.as_ref().unwrap().play_sound(clip, true);
+    }
+    app.sync_clip_progress();
+    assert_eq!(app.playing.len(), 2);
+    click_label(&mut app, &ctx, "Remove Intro");
+    assert_eq!(app.playing, [clip_key(&before[0].path)]);
+    assert_eq!(app.settings.sounds.len(), 2);
+    click_label(&mut app, &ctx, "Unassigned");
+    app.pad_filter = "last".into();
+    app.dirty_since = None;
+    click_label(&mut app, &ctx, "Undo removal");
+    assert_eq!(app.settings.sounds, before);
+    assert_eq!(app.board_page(), music);
+    assert!(app.dirty_since.is_some() && app.pad_filter.is_empty());
+    assert_eq!(app.playing, [clip_key(&before[0].path)]);
+    assert_eq!(app.engine.as_ref().unwrap().clip_progress().len(), 1);
+    assert!(app.clip_loads.is_none() && app.removed_pads.is_empty());
+    let tree = board_frame(&mut app, &ctx, vec![])
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(id, node)| *id == tree.focus && node.label() == Some("Play Intro"))
+    );
+}
+
+fn undo_key(repeat: bool) -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Z,
+        physical_key: Some(egui::Key::Z),
+        pressed: true,
+        repeat,
+        modifiers: egui::Modifiers::COMMAND,
+    }
+}
+
+#[test]
+fn keyboard_undo_respects_text_edits_repeats_and_new_shortcut_owners() {
+    let (mut app, ctx) = paged_app(&["a", "b", "c"]);
+    app.settings.sounds[1].hotkey = Some("Ctrl+Alt+K".into());
+    app.settings.sounds[2].hotkey = Some("Ctrl+Alt+J".into());
+    app.remove_clip(1);
+    app.remove_clip(1);
+    app.assign_hotkey(&Binding::Mute, Some("Alt+Ctrl+K".into()));
+    app.assign_hotkey(&Binding::Pad("a.wav".into()), Some("Ctrl+Alt+J".into()));
+    let search = egui::Id::new("soundboard-search");
+    ctx.memory_mut(|m| m.request_focus(search));
+    board_frame(&mut app, &ctx, vec![]);
+    board_frame(&mut app, &ctx, vec![egui::Event::Text("a".into())]);
+    board_frame(&mut app, &ctx, vec![undo_key(false)]);
+    assert_eq!(app.removed_pads.len(), 2, "search owns its undo");
+    let release = egui::Event::Key {
+        key: egui::Key::Z,
+        physical_key: Some(egui::Key::Z),
+        pressed: false,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    ctx.memory_mut(|m| m.surrender_focus(search));
+    board_frame(&mut app, &ctx, vec![release.clone()]);
+    board_frame(&mut app, &ctx, vec![undo_key(false)]);
+    board_frame(&mut app, &ctx, vec![undo_key(true)]);
+    assert_eq!(
+        app.removed_pads.len(),
+        1,
+        "one physical press restores one pad"
+    );
+    assert_eq!(app.settings.sounds[1].display_name(), "c");
+    assert!(app.settings.sounds[1].hotkey.is_none());
+    assert_eq!(app.settings.sounds[0].hotkey.as_deref(), Some("Ctrl+Alt+J"));
+    board_frame(&mut app, &ctx, vec![release]);
+    board_frame(&mut app, &ctx, vec![undo_key(false)]);
+    assert_eq!(
+        app.settings
+            .sounds
+            .iter()
+            .map(Pad::display_name)
+            .collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    assert!(app.settings.sounds[1].hotkey.is_none());
+    assert_eq!(app.settings.hotkeys.mute.as_deref(), Some("Alt+Ctrl+K"));
+    assert!(app.sound_status.0.contains("without a shortcut"));
+}
+
+#[test]
+fn undo_last_pad_is_keyboard_accessible_on_small_boards() {
+    for zoom in [1., 1.5] {
+        let (mut app, ctx) = paged_app(&["only"]);
+        ctx.options_mut(|options| options.zoom_factor = zoom);
+        let size = egui::vec2(700., 420.) / zoom;
+        app.remove_clip(0);
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let focused = |app: &mut App, events: Vec<egui::Event>, label: &str| {
+            let tree = driver::draw(app, &ctx, size, events)
+                .platform_output
+                .accesskit_update
+                .unwrap();
+            tree.nodes
+                .iter()
+                .find(|(id, node)| *id == tree.focus && node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+        };
+        for _ in 0..4 {
+            focused(&mut app, vec![], "");
+        }
+        assert!(
+            (0..32)
+                .any(|_| focused(&mut app, vec![press(egui::Key::Tab)], "Undo removal").is_some())
+        );
+        for _ in 0..5 {
+            focused(&mut app, vec![], "");
+        }
+        let bounds = focused(&mut app, vec![], "Undo removal").unwrap();
+        assert!(
+            bounds.y0 >= 0. && bounds.y1 <= f64::from(size.y) && bounds.x1 <= f64::from(size.x),
+            "{bounds:?} at {zoom}"
+        );
+        // Removing the last pad focuses Add. Keep Undo visible beside it even at 150%.
+        assert!(
+            focused(
+                &mut app,
+                vec![press(egui::Key::Tab)],
+                "Add your first clips"
+            )
+            .is_some()
+        );
+        for _ in 0..5 {
+            focused(&mut app, vec![], "");
+        }
+        let frame = driver::draw(&mut app, &ctx, size, vec![]);
+        assert!(
+            frame.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == "Undo removal"
+                    && shape.clip_rect.contains_rect(text.visual_bounding_rect())
+            )),
+            "Undo hidden while Add has focus at {zoom}"
+        );
+        let mut back = press(egui::Key::Tab);
+        if let egui::Event::Key { modifiers, .. } = &mut back {
+            *modifiers = egui::Modifiers::SHIFT;
+        }
+        focused(&mut app, vec![back], "");
+        assert!(focused(&mut app, vec![], "Undo removal").is_some());
+        focused(&mut app, vec![press(egui::Key::Enter)], "");
+        for _ in 0..5 {
+            focused(&mut app, vec![], "");
+        }
+        assert!(focused(&mut app, vec![], "Play only").is_some());
+        assert_eq!(app.settings.sounds.len(), 1);
+        assert_eq!(app.sound_status.0, "Restored only");
+    }
 }

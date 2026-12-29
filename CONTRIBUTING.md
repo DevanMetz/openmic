@@ -18,7 +18,7 @@ Use Python 3 (`python3` on Linux). Each verifier run prints a new `target/eviden
 | --- | --- |
 | `python scripts/verify.py voice-install` | Voice → AI Voice. A loopback fixture pauses a download for cancellation, retry, selection and repair. Includes PNGs, AccessKit states, request history and queue isolation checks. |
 | `python scripts/verify.py voice-install --online` | Also downloads the pinned pack into a fresh temporary directory (up to 480 MB on x64), converts bundled synthetic speech and saves a WAV and block timings. |
-| `python scripts/verify.py soundboard` | Soundboard → playback controls. Tab order, keyboard actions, focus during resizing and import, and light/dark screenshots. |
+| `python scripts/verify.py soundboard` | Soundboard → playback controls and pads. Checks tab order, keyboard focus, undo, page assignment during imports and saves, and light/dark screenshots. |
 
 Voice isolation follows this state diagram. The isolated stream tests exercise delayed output with full queues. Timings measure conversion computation only.
 

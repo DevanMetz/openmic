@@ -739,7 +739,7 @@ fn snapshot_console() {
             snapshot(
                 &mut app,
                 &format!("readme-voice-{theme}"),
-                egui::vec2(1180., 980.),
+                egui::vec2(1180., 1080.),
                 1.4,
                 dark,
             );
@@ -779,6 +779,15 @@ fn snapshot_console() {
         if page == super::Page::Soundboard {
             app.settings.monitor_clips = true;
             app.settings.clip_monitor_volume = 0.35;
+            app.settings.board_pages = [(1, "Reactions"), (2, "Music")]
+                .map(|(id, name)| crate::config::BoardPage {
+                    id,
+                    name: name.into(),
+                })
+                .into();
+            for (pad, page) in app.settings.sounds.iter_mut().zip([1, 1, 1, 2, 1, 2]) {
+                pad.page = Some(page);
+            }
             let key = super::clip_key(&app.settings.sounds[0].path);
             app.playing.push(key);
             app.pad_progress.insert(
@@ -817,6 +826,10 @@ fn snapshot_console() {
                 1.5,
                 true,
             );
+            app.settings
+                .sounds
+                .push(crate::config::Pad::new("Countdown.wav".into()));
+            app.remove_clip(app.settings.sounds.len() - 1);
         }
         if page == super::Page::Record {
             snapshot(&mut app, "console-record-idle", size, 1.15, true);

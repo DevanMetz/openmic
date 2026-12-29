@@ -58,8 +58,10 @@ pub struct Settings {
     pub match_clips: bool,
     /// Soundboard pages, in tab order. Pads name theirs by id.
     pub board_pages: Vec<BoardPage>,
-    /// The page being shown (`None`: every pad).
+    /// The named page being shown, if any.
     pub board_page: Option<u32>,
+    /// With no named page selected, show only pads without a page.
+    pub board_unassigned: bool,
     pub large_pads: bool,
     pub start_with_windows: bool,
     pub auto_start: bool,
@@ -141,6 +143,7 @@ impl Default for Settings {
             match_clips: false,
             board_pages: Vec::new(),
             board_page: None,
+            board_unassigned: false,
             large_pads: false,
             start_with_windows: false,
             auto_start: true,

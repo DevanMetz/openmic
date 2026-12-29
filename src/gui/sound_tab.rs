@@ -66,6 +66,7 @@ impl Drop for ClipImport {
 pub(super) struct RecordingSave {
     job: Receiver<anyhow::Result<PathBuf>>,
     add_to_board: bool,
+    page: Option<u32>,
 }
 
 enum RecordingDestination {
@@ -179,7 +180,7 @@ impl App {
         self.pad_view = PadView::All;
     }
 
-    /// The page being shown; `None` shows every pad.
+    /// The named page, also the destination for new clips.
     fn board_page(&self) -> Option<u32> {
         self.settings
             .board_page
@@ -187,9 +188,24 @@ impl App {
     }
 
     fn show_board_page(&mut self, page: Option<u32>) {
-        if self.settings.board_page != page {
+        if self.settings.board_page != page || self.settings.board_unassigned {
             self.settings.board_page = page;
+            self.settings.board_unassigned = false;
             self.touch();
+        }
+    }
+
+    fn showing_unassigned(&self) -> bool {
+        self.settings.board_unassigned
+            && self.settings.board_page.is_none()
+            && !self.settings.board_pages.is_empty()
+    }
+
+    fn pad_on_current_page(&self, page: Option<u32>) -> bool {
+        if self.showing_unassigned() {
+            page.is_none_or(|id| !self.settings.board_pages.iter().any(|p| p.id == id))
+        } else {
+            self.board_page().is_none_or(|id| page == Some(id))
         }
     }
 
@@ -199,7 +215,15 @@ impl App {
         let pages = &mut self.settings.board_pages;
         let existing = pages.iter().find(|p| p.name.eq_ignore_ascii_case(&name));
         let id = existing.map(|page| page.id).unwrap_or_else(|| {
-            let id = pages.iter().map(|page| page.id).max().unwrap_or(0) + 1;
+            let mut id = pages
+                .iter()
+                .map(|page| page.id)
+                .max()
+                .unwrap_or(0)
+                .wrapping_add(1);
+            while id == 0 || pages.iter().any(|page| page.id == id) {
+                id = id.wrapping_add(1);
+            }
             pages.push(BoardPage { id, name });
             id
         });
@@ -212,11 +236,26 @@ impl App {
     /// Delete a page. Its pads stay on the board.
     fn delete_board_page(&mut self, id: u32) {
         self.settings.board_pages.retain(|page| page.id != id);
-        for pad in &mut self.settings.sounds {
+        // A later page may reuse the ID. Detach pending and removed clips too.
+        for pad in self
+            .settings
+            .sounds
+            .iter_mut()
+            .chain(self.removed_pads.iter_mut().map(|(_, pad)| pad))
+        {
             pad.page = pad.page.filter(|page| *page != id);
+        }
+        if let Some(import) = &mut self.clip_import {
+            import.pages.retain(|_, page| *page != id);
+        }
+        if let Some(save) = &mut self.recording_save {
+            save.page = save.page.filter(|page| *page != id);
         }
         if self.settings.board_page == Some(id) {
             self.settings.board_page = None;
+        }
+        if self.settings.board_pages.is_empty() {
+            self.settings.board_unassigned = false;
         }
         self.touch();
     }
@@ -226,6 +265,16 @@ impl App {
             && pad.page != page
         {
             pad.page = page;
+            let destination = self
+                .settings
+                .board_pages
+                .iter()
+                .find(|p| Some(p.id) == page)
+                .map_or_else(|| "Unassigned".to_owned(), page_label);
+            self.sound_status = (
+                format!("Moved {} to {destination}", pad.display_name()),
+                GREEN,
+            );
             self.touch();
         }
     }
@@ -233,6 +282,7 @@ impl App {
     /// Page tabs. Drop a pad on one to move it there.
     fn draw_board_pages(&mut self, ui: &mut egui::Ui) {
         let current = self.board_page();
+        let unassigned = self.showing_unassigned();
         let mut show = None;
         let mut dropped = None;
         let mut rename = None;
@@ -241,11 +291,24 @@ impl App {
             ui.spacing_mut().item_spacing.x = 6.;
             if !self.settings.board_pages.is_empty() {
                 let all = ui
-                    .selectable_label(current.is_none(), "All pads")
+                    .selectable_label(current.is_none() && !unassigned, "All pads")
                     .on_hover_text("Show the pads from every page");
                 widgets::scroll_on_focus(&all);
                 if all.clicked() {
                     show = Some(None);
+                }
+                let none = ui.selectable_label(unassigned, "Unassigned").on_hover_text(
+                    "Show pads without a page. Drop a pad here to take it off its page.",
+                );
+                widgets::scroll_on_focus(&none);
+                if none.clicked() {
+                    widgets::finish_keyboard_activation(ui.ctx());
+                    self.settings.board_page = None;
+                    self.settings.board_unassigned = true;
+                    self.touch();
+                }
+                if let Some(index) = pad_dropped_on_tab(ui, &none) {
+                    dropped = Some((index, None));
                 }
             }
             for page in &self.settings.board_pages {
@@ -254,8 +317,11 @@ impl App {
                         egui::UiBuilder::new().id(egui::Id::new(("board-page", page.id))),
                         |ui| {
                             ui.add(
-                                egui::Button::selectable(current == Some(page.id), &page.name)
-                                    .truncate(),
+                                egui::Button::selectable(
+                                    current == Some(page.id),
+                                    page_label(page),
+                                )
+                                .truncate(),
                             )
                         },
                     )
@@ -264,16 +330,8 @@ impl App {
                 if tab.clicked() {
                     show = Some(Some(page.id));
                 }
-                if tab.dnd_hover_payload::<usize>().is_some() {
-                    ui.painter().rect_stroke(
-                        tab.rect.expand(2.),
-                        5.,
-                        egui::Stroke::new(2., CYAN),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                if let Some(pad) = tab.dnd_release_payload::<usize>() {
-                    dropped = Some((*pad, page.id));
+                if let Some(index) = pad_dropped_on_tab(ui, &tab) {
+                    dropped = Some((index, Some(page.id)));
                 }
                 let menu_id = egui::Popup::default_response_id(&tab);
                 let keyboard = tab.has_focus()
@@ -292,7 +350,13 @@ impl App {
                     .width(220.)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
-                        if page_name_form(ui, &mut self.page_name, "Rename", opening) {
+                        if page_name_form(
+                            ui,
+                            &mut self.page_name,
+                            opening,
+                            &self.settings.board_pages,
+                            Some(page.id),
+                        ) {
                             rename = Some(page.id);
                             ui.close();
                         }
@@ -311,7 +375,10 @@ impl App {
                 }
                 tab.on_hover_text("Drop a pad here to move it. Right-click to rename or delete.");
             }
-            self.draw_new_page(ui);
+            let new_page = self.draw_new_page(ui);
+            if delete.is_some() && self.settings.sounds.is_empty() {
+                focus_soundboard_control(ui.ctx(), new_page);
+            }
         });
         if let Some(page) = show {
             widgets::finish_keyboard_activation(ui.ctx());
@@ -331,14 +398,16 @@ impl App {
         if let Some(id) = delete {
             widgets::finish_keyboard_activation(ui.ctx());
             self.delete_board_page(id);
-            focus_soundboard_control(ui.ctx(), egui::Id::new("soundboard-search"));
+            if !self.settings.sounds.is_empty() {
+                focus_soundboard_control(ui.ctx(), egui::Id::new("soundboard-search"));
+            }
         }
         if let Some((index, page)) = dropped {
-            self.set_pad_page(index, Some(page));
+            self.set_pad_page(index, page);
         }
     }
 
-    fn draw_new_page(&mut self, ui: &mut egui::Ui) {
+    fn draw_new_page(&mut self, ui: &mut egui::Ui) -> egui::Id {
         let button = ui
             .scope_builder(
                 egui::UiBuilder::new().id(egui::Id::new("board-page-new")),
@@ -358,7 +427,13 @@ impl App {
             .width(220.)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                add = page_name_form(ui, &mut self.page_name, "Create", opening);
+                add = page_name_form(
+                    ui,
+                    &mut self.page_name,
+                    opening,
+                    &self.settings.board_pages,
+                    None,
+                );
                 if add {
                     ui.close();
                 }
@@ -373,6 +448,7 @@ impl App {
         {
             button.request_focus();
         }
+        button.id
     }
 
     /// Choose a pad's page in its menus.
@@ -388,13 +464,14 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
             ui.label("Page");
-            let none = ui.selectable_label(current.is_none(), "None");
+            let none = ui.selectable_label(current.is_none(), "Unassigned");
             if none.clicked() {
                 chosen = Some((None, none.has_focus()));
             }
             for page in &self.settings.board_pages {
-                let choice = ui
-                    .add(egui::Button::selectable(current == Some(page.id), &page.name).truncate());
+                let choice = ui.add(
+                    egui::Button::selectable(current == Some(page.id), page_label(page)).truncate(),
+                );
                 if choice.clicked() {
                     chosen = Some((Some(page.id), choice.has_focus()));
                 }
@@ -402,8 +479,7 @@ impl App {
         });
         if let Some((page, focused)) = chosen {
             self.set_pad_page(index, page);
-            let hidden = self.board_page().is_some_and(|shown| page != Some(shown));
-            if hidden {
+            if !self.pad_on_current_page(page) {
                 // The pad leaves the page being shown, and its menu with it.
                 ui.close();
                 if focused {
@@ -415,7 +491,7 @@ impl App {
     }
 
     fn pad_matches(&self, pad: &Pad, query: &str) -> bool {
-        if self.board_page().is_some_and(|page| pad.page != Some(page)) {
+        if !self.pad_on_current_page(pad.page) {
             return false;
         }
         let visible = match self.pad_view {
@@ -516,7 +592,7 @@ impl App {
         egui::Popup::close_all(ctx);
         self.clear_pad_filters();
         // Show the pad where it lives, unless every pad is already showing.
-        if self.board_page().is_some() {
+        if !self.pad_on_current_page(self.settings.sounds[index].page) {
             self.show_board_page(self.settings.sounds[index].page);
         }
         self.pad_to_reveal = Some(path);
@@ -682,6 +758,20 @@ impl App {
         self.import_sounds(paths, ctx);
     }
 
+    /// Re-adding the same file supersedes any removed version of that pad.
+    fn add_new_pad(&mut self, path: PathBuf, page: Option<u32>) -> bool {
+        if self.settings.sounds.iter().any(|pad| pad.path == path) {
+            return false;
+        }
+        self.removed_pads.retain(|(_, pad)| pad.path != path);
+        self.settings.sounds.push(Pad {
+            page,
+            ..Pad::new(path)
+        });
+        self.touch();
+        true
+    }
+
     /// Both the file picker and native file drops validate and cache clips
     /// before adding pads. Existing pads keep their names, trims and hotkeys.
     fn import_sounds(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
@@ -722,6 +812,7 @@ impl App {
                 }
             } else {
                 let path = import.files.pop_front().expect("an import job has a path");
+                let page = import.pages.remove(&path);
                 let result = result.and_then(|clip| {
                     clip.validate_source(&path)?;
                     Ok(clip)
@@ -729,21 +820,12 @@ impl App {
                 match result {
                     Ok(clip) => {
                         self.cache_clip(path.clone(), clip);
-                        if !self.settings.sounds.iter().any(|pad| pad.path == path) {
-                            // The page may have been deleted while decoding.
-                            let page = import.pages.remove(&path).filter(|page| {
-                                self.settings.board_pages.iter().any(|p| p.id == *page)
-                            });
-                            self.settings.sounds.push(Pad {
-                                page,
-                                ..Pad::new(path)
-                            });
+                        if self.add_new_pad(path, page) {
                             if !ctx.memory(|memory| {
                                 memory.has_focus(egui::Id::new("soundboard-search"))
                             }) {
                                 self.clear_pad_filters();
                             }
-                            self.touch();
                             import.added += 1;
                         }
                     }
@@ -781,6 +863,7 @@ impl App {
                 Err(error) => {
                     crate::logfile::error(format_args!("could not start clip import: {error}"));
                     import.files.pop_front();
+                    import.pages.remove(&path);
                     import.invalid.push(file_name(&path));
                 }
             }
@@ -817,6 +900,7 @@ impl App {
         };
         import.cancel.store(true, Ordering::Relaxed);
         import.files.clear();
+        import.pages.clear();
         import.total = 0;
         import.added = 0;
         import.invalid.clear();
@@ -872,7 +956,66 @@ impl App {
             self.capturing = None;
         }
         self.sound_status = (format!("Removed {}", removed.display_name()), MUTED);
+        self.removed_pads.push_back((index, removed));
+        if self.removed_pads.len() > 20 {
+            self.removed_pads.pop_front();
+        }
         self.touch();
+    }
+
+    fn undo_pad_removal(&mut self, ctx: &egui::Context) {
+        let Some((index, mut pad)) = self.removed_pads.pop_back() else {
+            return;
+        };
+        // A reassigned shortcut belongs to its new owner, even during capture.
+        let taken = pad.hotkey.take_if(|key| {
+            self.configured_shortcuts()
+                .any(|(other, _, _)| crate::hotkeys::same(key, other))
+        });
+        let name = pad.display_name();
+        self.sound_status = match taken {
+            Some(key) => (
+                format!("{key} in use · Restored {name} without a shortcut"),
+                AMBER,
+            ),
+            None => (format!("Restored {name}"), GREEN),
+        };
+        self.finish_pad_rename(true);
+        self.capturing = None;
+        self.close_trim_editor();
+        egui::Popup::close_all(ctx);
+        if !self.pad_on_current_page(pad.page) {
+            self.show_board_page(pad.page);
+        }
+        if !self.pad_matches(&pad, &self.pad_filter.trim().to_lowercase()) {
+            self.clear_pad_filters();
+        }
+        self.pad_to_reveal = Some(pad.path.clone());
+        self.settings
+            .sounds
+            .insert(index.min(self.settings.sounds.len()), pad);
+        self.touch();
+        widgets::finish_keyboard_activation(ctx);
+        ctx.request_repaint();
+    }
+
+    fn removal_shortcut(&self, ctx: &egui::Context) -> bool {
+        if self.removed_pads.is_empty()
+            || self.capturing.is_some()
+            || self.renaming_pad.is_some()
+            || self.confirm_quit
+            || self.show_release_notes
+            || ctx.text_edit_focused()
+            || egui::Popup::is_any_open(ctx)
+        {
+            return false;
+        }
+        ctx.input_mut(|input| {
+            input.focused && input.events.iter().any(|event| matches!(
+                event, egui::Event::Key { key: egui::Key::Z, pressed: true, repeat: false, modifiers, .. }
+                if modifiers.command_only()
+            )) && input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)
+        })
     }
 
     fn set_pad_volume(&mut self, index: usize, volume: f32) {
@@ -1027,7 +1170,11 @@ impl App {
             });
         match spawned {
             Ok(_) => {
-                self.recording_save = Some(RecordingSave { job, add_to_board });
+                self.recording_save = Some(RecordingSave {
+                    job,
+                    add_to_board,
+                    page: self.board_page(),
+                });
                 self.record_status = ("Saving recording…".into(), CYAN);
                 if self.page == super::Page::Record
                     && ctx.input(|input| {
@@ -1067,6 +1214,7 @@ impl App {
             )),
         };
         let add_to_board = save.add_to_board;
+        let page = save.page;
         let controls = ctx.data(|data| {
             data.get_temp::<(Vec<egui::Id>, egui::Id)>(egui::Id::new("recording-controls"))
         });
@@ -1101,14 +1249,7 @@ impl App {
                 if add_to_board {
                     self.record_status =
                         (format!("Added {} to your pads", file_name(&path)), GREEN);
-                    if !self.settings.sounds.iter().any(|pad| pad.path == path) {
-                        let page = self.board_page();
-                        self.settings.sounds.push(Pad {
-                            page,
-                            ..Pad::new(path)
-                        });
-                        self.touch();
-                    }
+                    self.add_new_pad(path, page);
                     if !ctx.memory(|memory| memory.has_focus(egui::Id::new("soundboard-search"))) {
                         self.clear_pad_filters();
                     }
@@ -2384,10 +2525,12 @@ impl App {
         let sounds = self.settings.sounds.clone();
         let filtered = self.pad_view != PadView::All
             || !self.pad_filter.trim().is_empty()
+            || self.showing_unassigned()
             || self.board_page().is_some();
         let mut add_header = None;
         let mut add_empty = None;
         let mut remove_index = None;
+        let mut undo = false;
         let mut pad_scope = None;
         let mut trim_open = false;
         let mut large_pads = self.settings.large_pads;
@@ -2418,6 +2561,18 @@ impl App {
                 }
             },
             |ui| {
+                let removed = self.removed_pads.back().map(|(_, pad)| pad.display_name());
+                if !sounds.is_empty()
+                    && let Some(name) = &removed
+                {
+                    ui.horizontal(|ui| {
+                        undo = removal_undo_button(ui, name);
+                        ui.weak("Ctrl+Z");
+                        ui.add(egui::Label::new(name).truncate())
+                            .on_hover_text(name);
+                    });
+                }
+                self.draw_board_pages(ui);
                 if sounds.is_empty() {
                     let remaining = (viewport_h - (ui.cursor().top() - page_top) - 20.0).max(150.0);
                     let empty_content_h = 112.0;
@@ -2430,8 +2585,21 @@ impl App {
                             ui.set_width(ui.available_width());
                             ui.add_space(pad_y);
                             ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("No clips yet").size(17.0).strong());
-                                ui.weak("Drop audio files here, or choose a few below.");
+                                if let Some(name) = &removed {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("Removed {name}"))
+                                                .size(17.)
+                                                .strong(),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(name);
+                                    undo = removal_undo_button(ui, name);
+                                } else {
+                                    ui.label(RichText::new("No clips yet").size(17.0).strong());
+                                    ui.weak("Drop audio files here, or choose a few below.");
+                                }
                                 ui.add_space(10.0);
                                 let response = add_clips_button(ui, "Add your first clips");
                                 widgets::scroll_on_focus(&response);
@@ -2445,7 +2613,6 @@ impl App {
                             ui.add_space(pad_y);
                         });
                 } else {
-                    self.draw_board_pages(ui);
                     let to_first = self.draw_pad_filters(ui, focus_to_reveal);
                     if !compact {
                         ui.add_space(8.0);
@@ -2465,6 +2632,8 @@ impl App {
                                 "Star a pad to put it on the floating strip."
                             } else if self.pad_view == PadView::Active {
                                 "No clips are playing, paused or loading."
+                            } else if self.showing_unassigned() {
+                                "Every pad is on a page. Drop a pad onto Unassigned to take it off its page."
                             } else {
                                 "This page is empty. Drop audio files here, or drag pads onto its name from All pads."
                             };
@@ -2740,7 +2909,9 @@ impl App {
         if add.is_some_and(|response| response.clicked()) {
             self.add_sounds(ui.ctx());
         }
-        if let Some((index, keyboard)) = remove_index {
+        if undo || self.removal_shortcut(ui.ctx()) {
+            self.undo_pad_removal(ui.ctx());
+        } else if let Some((index, keyboard)) = remove_index {
             self.remove_clip(index);
             if keyboard && let Some(scope) = pad_scope {
                 let filter = self.pad_filter.trim().to_lowercase();
@@ -2908,8 +3079,49 @@ struct PadState<'a> {
     renaming: bool,
 }
 
-/// A page name field and its button. Returns whether a usable name was entered.
-fn page_name_form(ui: &mut egui::Ui, name: &mut String, action: &str, opening: bool) -> bool {
+fn removal_undo_button(ui: &mut egui::Ui, name: &str) -> bool {
+    let undo = ui
+        .button("Undo removal")
+        .on_hover_text(format!("Restore {name} and its settings (Ctrl+Z)"));
+    widgets::scroll_on_focus(&undo);
+    undo.clicked()
+}
+
+fn pad_dropped_on_tab(ui: &egui::Ui, tab: &egui::Response) -> Option<usize> {
+    if tab.dnd_hover_payload::<usize>().is_some() {
+        ui.painter().rect_stroke(
+            tab.rect.expand(2.),
+            5.,
+            egui::Stroke::new(2., CYAN),
+            egui::StrokeKind::Inside,
+        );
+    }
+    tab.dnd_release_payload::<usize>().map(|pad| *pad)
+}
+
+fn reserved_page_name(name: &str) -> bool {
+    ["All pads", "Unassigned", "New page"]
+        .iter()
+        .any(|label| name.eq_ignore_ascii_case(label))
+}
+
+/// Distinguish previously saved pages that share a name with a built-in tab.
+fn page_label(page: &BoardPage) -> String {
+    if reserved_page_name(&page.name) {
+        format!("{} (page)", page.name)
+    } else {
+        page.name.clone()
+    }
+}
+
+/// Creating an existing page opens it. Renaming must not create a twin.
+fn page_name_form(
+    ui: &mut egui::Ui,
+    name: &mut String,
+    opening: bool,
+    pages: &[BoardPage],
+    renaming: Option<u32>,
+) -> bool {
     let field = ui.add(
         egui::TextEdit::singleline(name)
             .id_salt("page-name")
@@ -2919,11 +3131,26 @@ fn page_name_form(ui: &mut egui::Ui, name: &mut String, action: &str, opening: b
     if opening {
         field.request_focus();
     }
-    let named = !name.trim().is_empty();
+    let name = name.trim();
+    let reserved = reserved_page_name(name);
+    let duplicate = renaming.is_some_and(|id| {
+        pages
+            .iter()
+            .any(|p| p.id != id && p.name.eq_ignore_ascii_case(name))
+    });
+    if reserved || duplicate {
+        ui.weak("That name is in use. Choose another.");
+    }
+    let named = !name.is_empty() && !reserved && !duplicate;
     let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
     if enter && !named {
         field.request_focus();
     }
+    let action = if renaming.is_some() {
+        "Rename"
+    } else {
+        "Create"
+    };
     let button = ui.add_enabled(named, egui::Button::new(action));
     button.clicked() || (named && enter)
 }
