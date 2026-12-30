@@ -259,9 +259,9 @@ fn native_helper_text_and_links_remain_readable_when_the_system_theme_changes() 
                         "Processed output",
                         "Monitor output",
                         DEFAULT_MIC_HELP,
-                        "How loud you are going in",
-                        "Keeps your voice, drops the room",
-                        "Start to see your mic",
+                        "Sets your mic level before noise removal and gates.",
+                        "Reduces steady background noise while you talk.",
+                        "Quieter",
                         "DeepFilterNet",
                     ],
                     super::Page::Soundboard => &[

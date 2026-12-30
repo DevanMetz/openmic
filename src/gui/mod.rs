@@ -4449,13 +4449,35 @@ mod tests {
             let mut app = App::stopped(Settings::default());
             let (texts, _) = render(&mut app, size);
             let rows = [
-                ("Your mic", "How loud you are going in"),
-                ("Remove rumble", "Cuts low thumps and hum"),
-                ("Remove noise", "Keeps your voice, drops the room"),
-                ("Speech gate", "Opens for any speech"),
-                ("Quiet cut-off", "Mutes anything below a level"),
-                ("Mic output", "Level before soundboard"),
-                ("Hear yourself", "Processed mic in your headphones"),
+                (
+                    "Your mic",
+                    "Sets your mic level before noise removal and gates.",
+                ),
+                (
+                    "Remove rumble",
+                    "Cuts low sounds like desk bumps and fan rumble.",
+                ),
+                (
+                    "Remove noise",
+                    "Reduces steady background noise while you talk.",
+                ),
+                ("Speech gate", "Lets sound through when it detects speech."),
+                (
+                    "Quiet cut-off",
+                    "Mutes sounds quieter than the level you set.",
+                ),
+                (
+                    "Keep my voice even",
+                    "Boosts soft words and lowers loud ones to even out speech.",
+                ),
+                (
+                    "Mic output",
+                    "Adjusts your processed voice without changing clip volume.",
+                ),
+                (
+                    "Hear yourself",
+                    "Plays your processed voice back through your headphones.",
+                ),
             ];
             let mut last_top = 0.0;
             for (title, explain) in rows {

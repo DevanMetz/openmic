@@ -90,17 +90,17 @@ Use **Test my mic** and compare **Raw** with **Cleaned** to try different combin
 
 On a wide window, **Voice** puts devices and presets beside **Voice processing**. Narrower windows stack them in that order. When space allows, a three-second graph compares the input and processed mic levels on the same scale. The traces show root mean square (RMS) levels, so brief peaks can appear higher on the meters.
 
-The **Voice** page lists each setting as a row, in the order your voice passes through them. Each row has its name, a short line saying what it does, a live picture of it working, and its value. On narrow windows or at larger text sizes, the picture and value move below the name and switch. Drag inside a picture to change the setting, scroll over it for fine steps, and double-click it to reset. **Tab** and **Shift+Tab** focus controls and scroll them into view; resizing keeps the focused control visible. In a focused picture, **Up** or **Right** increases the value and **Down** or **Left** decreases it by the same fine step as scrolling; **Home** and **End** select its minimum and maximum. A switch turns a setting on or off; rows that are off are dimmed.
+The **Voice** page lists each setting as a row, in the order your voice passes through them. Each row has its name, a short line saying what it does, a horizontal slider, and its value. On narrow windows or at larger text sizes, the control and value move below the name and switch. Hover over the name, description, or slider for tips on when to raise or lower it. Click or drag a slider to change the setting. Scroll over it for fine steps or double-click it to reset. **Tab** and **Shift+Tab** focus controls and scroll them into view; resizing keeps the focused control visible. With a control focused, **Up** or **Right** increases the value and **Down** or **Left** decreases it by the same fine step as scrolling; **Home** and **End** select its minimum and maximum. A switch turns a setting on or off; rows that are off are dimmed.
 
 | Row | What it does | Drag | Wheel step |
 |---|---|---|---|
-| **Your mic** | Input gain: how loud you are going in | Up or down | 0.5 dB |
-| **Remove rumble** | Cuts low thumps and hum below a pitch | The cutoff, left or right | 1 Hz |
-| **Remove noise** | The shaded area shows the input. The line shows the processed mic. | Either way, for strength | 1% |
-| **Speech gate** | The gate opens for speech, including other speakers and TV dialogue. Green shows when speech gets through. Lower the line if quiet words get cut off, raise it if noise gets through | The line, up or down | 1% |
-| **Quiet cut-off** | The level gate: mutes anything below the dashed line | The line, up or down | 1 dB |
-| **Keep my voice even** | Raises quiet speech and lowers loud speech toward the dashed line. Off by default | The line, up or down | 1 dB |
-| **Mic output** | Sets the processed microphone level before adding clips | Up or down | 0.5 dB |
+| **Your mic** | Adjusts mic level before noise removal and gates | Right for louder | 0.5 dB |
+| **Remove rumble** | Cuts low thumps and hum below a pitch | Right to cut more bass | 1 Hz |
+| **Remove noise** | Reduces background noise | Right for more suppression | 1% |
+| **Speech gate** | The gate opens for speech, including other speakers and TV dialogue. The live marker shows speech probability and turns green when the gate opens | Left if quiet words get cut off, right for stricter detection | 1% |
+| **Quiet cut-off** | Mutes audio below the threshold. The input marker turns green when the gate opens | Right for a higher threshold | 1 dB |
+| **Keep my voice even** | Raises quiet speech and lowers loud speech toward a target level. Off by default | Right for a louder target | 1 dB |
+| **Mic output** | Adjusts your processed voice without changing soundboard clip volume | Right for louder | 0.5 dB |
 | **Hear yourself** | The headphone monitor, on the monitor output chosen under **Routing**; use headphones to prevent feedback | Volume, left or right | 1% |
 
 **Keep my voice even** adjusts by up to 18 dB, and only while you talk. It holds its level through pauses so background noise doesn't swell between sentences. It takes a few seconds to settle when you first speak. Presets you save include it, and the built-in presets turn it off.

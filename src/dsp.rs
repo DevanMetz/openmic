@@ -240,7 +240,8 @@ impl HighPass {
 
 /// Rumble filter gain at `freq_hz` for `cutoff_hz`, dB (4th-order
 /// Butterworth magnitude).
-pub fn highpass_response_db(freq_hz: f32, cutoff_hz: f32) -> f32 {
+#[cfg(test)]
+fn highpass_response_db(freq_hz: f32, cutoff_hz: f32) -> f32 {
     -10.0 * (1.0 + (cutoff_hz / freq_hz).powi(8)).log10()
 }
 

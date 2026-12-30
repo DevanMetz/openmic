@@ -1,7 +1,6 @@
 //! The Voice page's settings, one row each, in the order your voice passes
 //! through them. Each row says in a few words what the setting does and
-//! shows it happening live, and the picture is also the control: drag
-//! inside it to change the setting, scroll for fine steps, double-click to
+//! has a horizontal slider. Drag to adjust, scroll for fine steps, double-click to
 //! reset. A switch turns a setting on or off; rows that are off are dimmed.
 
 use eframe::egui::{
@@ -11,24 +10,22 @@ use eframe::egui::{
 use crate::config::Settings;
 use crate::dsp::loudness::{LEVEL_TARGET_DB, LEVEL_TARGET_RANGE};
 use crate::dsp::{
-    self, GATE_THRESHOLD_RANGE, HIGHPASS_HZ, HIGHPASS_RANGE, INPUT_GAIN_RANGE, Model,
-    OUTPUT_GAIN_RANGE, VOICE_THRESHOLD,
+    GATE_THRESHOLD_RANGE, HIGHPASS_HZ, HIGHPASS_RANGE, INPUT_GAIN_RANGE, Model, OUTPUT_GAIN_RANGE,
+    VOICE_THRESHOLD,
 };
 use crate::engine::{SCOPE_FRAMES, ScopeFrame};
-use crate::gui::{AMBER, CYAN, GREEN, RED, VIOLET};
+use crate::gui::{CYAN, GREEN, RED, VIOLET};
 use crate::widgets;
 
 const VOICE_RANGE: std::ops::RangeInclusive<f32> = 0.05..=0.95;
 /// The bottom of the level pictures, dBFS.
 const FLOOR_DB: f32 = -70.0;
-const PICTURE_HEIGHT: f32 = 34.0;
+const PICTURE_PADDING: Vec2 = Vec2::new(5.0, 3.0);
+const PICTURE_HEIGHT: f32 = 44.0;
 const MIN_PICTURE_WIDTH: f32 = 80.0;
 const SWITCH_WIDTH: f32 = 32.0;
 const TITLE_WIDTH: f32 = 176.0;
 const VALUE_WIDTH: f32 = 94.0;
-/// Rumble picture's frequency span, Hz.
-const RUMBLE_SPAN: (f32, f32) = (20.0, 500.0);
-
 /// What changed in the rows this frame.
 #[derive(Debug, Default, PartialEq)]
 pub struct Changed {
@@ -47,11 +44,16 @@ struct Row<'a> {
     on: Option<bool>,
     title: &'a str,
     explain: &'a str,
+    help: &'a str,
     value: String,
     unit: &'a str,
     /// A second, clickable line under the value (the noise model).
     value_link: Option<&'a str>,
-    cursor: CursorIcon,
+    labels: (&'a str, &'a str),
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    default: f32,
+    marker: Option<(f32, Color32)>,
 }
 
 /// What the user did on a row.
@@ -65,7 +67,7 @@ struct RowInput {
 fn draw_row(
     ui: &mut egui::Ui,
     row: &Row,
-    paint: impl FnOnce(&egui::Painter, Rect, bool),
+    paint: impl FnOnce(&egui::Painter, Rect, bool, bool),
 ) -> RowInput {
     let mut active = row.on.unwrap_or(true);
     let mut switched = false;
@@ -73,7 +75,7 @@ fn draw_row(
     let picture_id = ui.make_persistent_id(("voice-picture", row.id));
     let picture = ui
         .horizontal_wrapped(|ui| {
-            ui.set_min_height(PICTURE_HEIGHT + 10.0);
+            ui.set_min_height(PICTURE_HEIGHT);
             let row_width = ui.available_width();
             let spacing = ui.spacing().item_spacing.x;
             let stacked = row_width
@@ -124,8 +126,11 @@ fn draw_row(
             ui.vertical(|ui| {
                 ui.set_width(TITLE_WIDTH.min((row_width - SWITCH_WIDTH - spacing).max(0.0)));
                 let title = RichText::new(row.title).font(widgets::heading(ui, 13.5));
-                ui.label(if active { title } else { title.weak() });
-                ui.label(RichText::new(row.explain).size(11.).weak());
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(if active { title } else { title.weak() })
+                    .on_hover_text(row.help);
+                ui.label(RichText::new(row.explain).size(11.5).weak())
+                    .on_hover_text(row.help);
             });
             // Keep the picture and its value together on a second line when
             // the window cannot fit the switch, title, picture and value.
@@ -138,26 +143,18 @@ fn draw_row(
             let (_, rect) = ui.allocate_space(Vec2::new(width, PICTURE_HEIGHT));
             let picture = ui
                 .interact(rect, picture_id, Sense::click_and_drag())
-                .on_hover_cursor(row.cursor);
+                .on_hover_cursor(CursorIcon::ResizeHorizontal);
             let painter = ui.painter_at(rect);
-            let well_border = if picture.dragged() {
-                CYAN
-            } else if picture.hovered() {
-                ui.visuals().widgets.hovered.bg_stroke.color
-            } else {
-                ui.visuals().widgets.noninteractive.bg_stroke.color
-            };
-            painter.rect(
-                rect,
-                6.0,
-                ui.visuals().extreme_bg_color,
-                Stroke::new(1.0, well_border),
-                egui::StrokeKind::Inside,
-            );
-            paint(&painter, rect.shrink2(Vec2::new(5.0, 3.0)), active);
-            if !active {
-                painter.rect_filled(rect, 6.0, ui.visuals().panel_fill.gamma_multiply(0.55));
+            let hot = picture.dragged() || picture.hovered();
+            if hot {
+                painter.rect_filled(
+                    rect,
+                    7.0,
+                    widgets::text_color(ui, CYAN).gamma_multiply(0.08),
+                );
             }
+            paint(&painter, rect.shrink2(PICTURE_PADDING), active, hot);
+            let picture = picture.on_hover_text(row.help);
             if picture.has_focus() {
                 painter.rect_stroke(
                     rect,
@@ -174,7 +171,21 @@ fn draw_row(
                 } else {
                     ui.visuals().weak_text_color()
                 });
-                ui.label(value);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                if row.value_link.is_none() {
+                    ui.add_space(8.0);
+                }
+                egui::Frame::new()
+                    .corner_radius(5)
+                    .inner_margin(egui::Margin::symmetric(7, 3))
+                    .fill(if active {
+                        widgets::text_color(ui, CYAN).gamma_multiply(0.09)
+                    } else {
+                        ui.visuals().extreme_bg_color
+                    })
+                    .show(ui, |ui| {
+                        ui.label(value);
+                    });
                 if let Some(text) = row.value_link {
                     // egui's text selection overwrites the link's assistive role.
                     ui.style_mut().interaction.selectable_labels = false;
@@ -253,7 +264,7 @@ fn switch(ui: &egui::Ui, rect: Rect, on: bool, hovered: bool) {
 /// A shared scale lets you compare the incoming level with the voice that
 /// leaves the processing chain, before any soundboard clips are added.
 pub fn signal_history(ui: &mut egui::Ui, frames: &[ScopeFrame]) {
-    let height = (ui.ctx().content_rect().height() - 651.).clamp(92., 164.);
+    let height = (ui.ctx().content_rect().height() - 691.).clamp(92., 164.);
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     response.on_hover_text(
@@ -332,18 +343,6 @@ fn level_y(rect: Rect, db: f32) -> f32 {
     rect.bottom() - ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0) * rect.height()
 }
 
-/// Faint studio gridlines inside dB scopes (-18 dB and -40 dB).
-fn db_grid(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let stroke = Stroke::new(1.0, color.gamma_multiply(0.16));
-    for db in [-18.0, -40.0] {
-        let y = level_y(rect, db);
-        painter.line_segment(
-            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            stroke,
-        );
-    }
-}
-
 fn trace(
     painter: &egui::Painter,
     rect: Rect,
@@ -399,45 +398,6 @@ fn area_fill(
     painter.add(Shape::mesh(mesh));
 }
 
-/// Shade contiguous stretches of history where `when` holds, merging adjacent
-/// frames into single rectangles so there are no vertical seams or draw bloat.
-fn shade(
-    painter: &egui::Painter,
-    rect: Rect,
-    frames: &[ScopeFrame],
-    when: impl Fn(&ScopeFrame) -> bool,
-    color: Color32,
-) {
-    let n = frames.len();
-    let mut i = 0;
-    while i < n {
-        if !when(&frames[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < n && when(&frames[i]) {
-            i += 1;
-        }
-        let left = frame_x(rect, start, n);
-        let right = if i < n {
-            frame_x(rect, i, n)
-        } else {
-            rect.right()
-        };
-        painter.rect_filled(
-            Rect::from_x_y_ranges(left..=right, rect.y_range()),
-            0.0,
-            color,
-        );
-    }
-}
-
-fn dashed(painter: &egui::Painter, rect: Rect, y: f32, color: Color32) {
-    let line = [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)];
-    painter.extend(Shape::dashed_line(&line, Stroke::new(1.0, color), 4.0, 3.0));
-}
-
 fn idle(painter: &egui::Painter, rect: Rect, text: &str, color: Color32, background: Color32) {
     let mut job = egui::epaint::text::LayoutJob::simple_singleline(
         text.to_owned(),
@@ -447,57 +407,8 @@ fn idle(painter: &egui::Painter, rect: Rect, text: &str, color: Color32, backgro
     job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(rect.width());
     let galley = painter.layout_job(job);
     let bounds = Rect::from_center_size(rect.center(), galley.size());
-    // Break the gate threshold line behind its explanation.
     painter.rect_filled(bounds.expand2(Vec2::new(4., 1.)), 3., background);
     painter.galley(bounds.min, galley, color);
-}
-
-/// Change `value` by a relative drag (up or right increases), `per_px` a pixel.
-fn drag_by(
-    picture: &egui::Response,
-    value: &mut f32,
-    per_px: f32,
-    range: std::ops::RangeInclusive<f32>,
-) -> bool {
-    let mut delta = picture.drag_delta();
-    if picture.drag_stopped_by(egui::PointerButton::Primary) {
-        // drag_delta is zero on release, even when the pointer moved again.
-        delta = picture.ctx.input(|input| input.pointer.delta());
-        if let Some(from_global) = picture.ctx.layer_transform_from_global(picture.layer_id) {
-            delta *= from_global.scaling;
-        }
-    }
-    let pixels = if delta.x.abs() > delta.y.abs() {
-        delta.x
-    } else {
-        -delta.y
-    };
-    let next = (*value + pixels * per_px).clamp(*range.start(), *range.end());
-    let changed = next != *value;
-    *value = next;
-    changed
-}
-
-/// Set `value` from where the pointer is along one axis of the picture.
-fn drag_to(
-    picture: &egui::Response,
-    rect: Rect,
-    value: &mut f32,
-    map: impl Fn(Pos2, Rect) -> f32,
-) -> bool {
-    if !picture.dragged()
-        && !picture.clicked()
-        && !picture.drag_stopped_by(egui::PointerButton::Primary)
-    {
-        return false;
-    }
-    let Some(pos) = picture.interact_pointer_pos() else {
-        return false;
-    };
-    let next = map(pos, rect);
-    let changed = next != *value;
-    *value = next;
-    changed
 }
 
 /// Wheel, keyboard and assistive adjustments share the same fine-step grid.
@@ -608,7 +519,7 @@ fn value_control(
         egui::WidgetInfo::slider(picture.enabled(), *value as f64 * scale, row.title)
     });
     ui.ctx().accesskit_node_builder(picture.id, |node| {
-        node.set_description(row.explain);
+        node.set_description(format!("{} {}", row.explain, row.help));
         node.set_value(format!("{:.2} {}", *value as f64 * scale, row.unit));
         node.set_min_numeric_value(*range.start() as f64 * scale);
         node.set_max_numeric_value(*range.end() as f64 * scale);
@@ -629,6 +540,78 @@ fn value_control(
     changed
 }
 
+fn slider_track(rect: Rect) -> std::ops::RangeInclusive<f32> {
+    rect.left() + 13.0..=rect.right() - 13.0
+}
+
+fn effect_slider(ui: &mut egui::Ui, row: &Row, value: &mut f32) -> RowInput {
+    let accent = widgets::text_color(ui, CYAN);
+    let weak = ui.visuals().weak_text_color();
+    let bg = ui.visuals().extreme_bg_color;
+    let mut input = draw_row(ui, row, |p, r, on, hot| {
+        let track = slider_track(r.expand2(PICTURE_PADDING));
+        let x = |v| egui::remap_clamp(v, row.range.clone(), track.clone());
+        let font = FontId::proportional(11.0);
+        let left = p.layout_no_wrap(row.labels.0.into(), font.clone(), weak);
+        let right = p.layout_no_wrap(row.labels.1.into(), font, weak);
+        let fits = left.size().x + right.size().x + 8.0 <= r.width();
+        let y = if fits { r.top() + 11.0 } else { r.center().y };
+        if fits {
+            p.galley(r.left_bottom() - Vec2::new(0.0, left.size().y), left, weak);
+            p.galley(r.right_bottom() - right.size(), right, weak);
+        }
+        let center = Pos2::new(x(*value), y);
+        let fill = if on || hot { accent } else { weak };
+        let bar = Rect::from_x_y_ranges(track.clone(), y - 2.5..=y + 2.5);
+        p.rect_filled(bar, 3.0, weak.gamma_multiply(0.32));
+        p.rect_filled(
+            Rect::from_min_max(bar.min, Pos2::new(center.x, bar.bottom())),
+            3.0,
+            fill,
+        );
+        if let Some((level, color)) = row.marker.filter(|_| on) {
+            p.vline(x(level), y - 6.0..=y + 6.0, Stroke::new(2.5, color));
+        }
+        if hot {
+            p.circle_filled(center, 12.0, accent.gamma_multiply(0.20));
+        }
+        p.circle(
+            center,
+            if hot { 8.0 } else { 7.0 },
+            fill,
+            Stroke::new(1.5, bg),
+        );
+        p.circle_filled(center, 3.5, if on || hot { Color32::WHITE } else { bg });
+    });
+    let slider = &input.picture;
+    if (slider.dragged()
+        || slider.clicked()
+        || slider.drag_stopped_by(egui::PointerButton::Primary))
+        && let Some(pos) = slider.interact_pointer_pos()
+    {
+        let raw = egui::remap_clamp(pos.x, slider_track(slider.rect), row.range.clone());
+        let steps = row.step.recip().round();
+        let next = (raw * steps).round() / steps;
+        if *value != next {
+            *value = next;
+            input.picture.mark_changed();
+            ui.ctx().request_repaint();
+        }
+    }
+    if value_control(
+        ui,
+        row,
+        &input,
+        value,
+        row.step,
+        row.range.clone(),
+        row.default,
+    ) {
+        input.picture.mark_changed();
+    }
+    input
+}
+
 /// The rows. `frames` is the recent history (empty when stopped);
 /// `strength_before_off` remembers the noise strength while that switch is off.
 pub fn voice_rows(
@@ -638,90 +621,44 @@ pub fn voice_rows(
     strength_before_off: &mut f32,
 ) -> Changed {
     let mut changed = Changed::default();
-    let weak = ui.visuals().weak_text_color();
-    let live = !frames.is_empty();
-    let background = ui.visuals().extreme_bg_color;
-    let input_color = widgets::text_color(ui, VIOLET);
-    let output_color = widgets::text_color(ui, CYAN);
-    let threshold_color = widgets::text_color(ui, AMBER);
-
     // ---- Your mic --------------------------------------------------------
     let row = Row {
         id: "mic",
         on: None,
         title: "Your mic",
-        explain: "How loud you are going in",
+        explain: "Sets your mic level before noise removal and gates.",
+        help: "Raise this if your voice is faint. Lower it if loud words sound distorted. This also changes the level reaching Quiet cut-off.",
         value: format!("{:+.1} dB", s.input_gain_db),
         unit: "dB",
         value_link: None,
-        cursor: CursorIcon::ResizeVertical,
+        labels: ("Quieter", "Louder"),
+        range: INPUT_GAIN_RANGE,
+        step: 0.5,
+        default: 0.0,
+        marker: None,
     };
-    let input = draw_row(ui, &row, |p, r, _| {
-        db_grid(p, r, weak);
-        // Near the top is too loud.
-        p.rect_filled(
-            Rect::from_x_y_ranges(r.x_range(), r.top()..=level_y(r, -6.0)),
-            0.0,
-            RED.gamma_multiply(0.12),
-        );
-        if live {
-            area_fill(
-                p,
-                r,
-                frames,
-                |f| level_y(r, f.input_db),
-                input_color.gamma_multiply(0.20),
-            );
-            trace(p, r, frames, |f| level_y(r, f.input_db), input_color);
-        } else {
-            idle(p, r, "Start to see your mic", weak, background);
-        }
-    });
-    changed.settings |= drag_by(&input.picture, &mut s.input_gain_db, 0.25, INPUT_GAIN_RANGE)
-        | value_control(
-            ui,
-            &row,
-            &input,
-            &mut s.input_gain_db,
-            0.5,
-            INPUT_GAIN_RANGE,
-            0.0,
-        );
+    let input = effect_slider(ui, &row, &mut s.input_gain_db);
+    changed.settings |= input.picture.changed();
 
     // ---- Remove rumble ---------------------------------------------------
     let row = Row {
         id: "rumble",
         on: Some(s.highpass),
         title: "Remove rumble",
-        explain: "Cuts low thumps and hum",
+        explain: "Cuts low sounds like desk bumps and fan rumble.",
+        help: "Move right to filter out more bass. If your voice starts sounding thin, move left to bring some bass back.",
         value: format!("{:.0} Hz", s.highpass_hz),
         unit: "Hz",
         value_link: None,
-        cursor: CursorIcon::ResizeHorizontal,
+        labels: ("Keep bass", "Cut bass"),
+        range: HIGHPASS_RANGE,
+        step: 1.0,
+        default: HIGHPASS_HZ,
+        marker: None,
     };
-    let cutoff_hz = s.highpass_hz;
-    let input = draw_row(ui, &row, |p, r, _| {
-        rumble_picture(p, r, cutoff_hz, weak, threshold_color)
-    });
+    let input = effect_slider(ui, &row, &mut s.highpass_hz);
+    changed.settings |= input.picture.changed();
     changed.settings |= toggle(input.switched, &mut s.highpass);
-    changed.settings |= drag_to(
-        &input.picture,
-        input.picture.rect,
-        &mut s.highpass_hz,
-        |pos, rect| {
-            freq_at(rect.shrink2(Vec2::new(4.0, 2.0)), pos.x)
-                .clamp(*HIGHPASS_RANGE.start(), *HIGHPASS_RANGE.end())
-                .round()
-        },
-    ) | value_control(
-        ui,
-        &row,
-        &input,
-        &mut s.highpass_hz,
-        1.0,
-        HIGHPASS_RANGE,
-        HIGHPASS_HZ,
-    );
 
     // ---- Remove noise ----------------------------------------------------
     let noise_on = s.strength > 0.0;
@@ -729,31 +666,22 @@ pub fn voice_rows(
         id: "noise",
         on: Some(noise_on),
         title: "Remove noise",
-        explain: "Keeps your voice, drops the room",
+        explain: "Reduces steady background noise while you talk.",
+        help: "Move right to suppress more noise. If your voice sounds watery or muffled, try less suppression. Click the model name to switch filters.",
         value: format!("{:.0}%", s.strength * 100.0),
         unit: "%",
         value_link: Some(match s.model {
             Model::DeepFilter => "DeepFilterNet",
             Model::Rnnoise => "RNNoise",
         }),
-        cursor: CursorIcon::ResizeHorizontal,
+        labels: ("Less filtering", "More filtering"),
+        range: 0.0..=1.0,
+        step: 0.01,
+        default: 1.0,
+        marker: None,
     };
-    let input = draw_row(ui, &row, |p, r, _| {
-        db_grid(p, r, weak);
-        if live {
-            // What came in, shaded smoothly; what went out, the line: the gap is the noise removed.
-            area_fill(
-                p,
-                r,
-                frames,
-                |f| level_y(r, f.input_db),
-                input_color.gamma_multiply(0.28),
-            );
-            trace(p, r, frames, |f| level_y(r, f.output_db), output_color);
-        } else {
-            idle(p, r, "Input and processed voice", weak, background);
-        }
-    });
+    let input = effect_slider(ui, &row, &mut s.strength);
+    changed.settings |= input.picture.changed();
     if input.switched {
         if noise_on {
             *strength_before_off = s.strength;
@@ -774,255 +702,110 @@ pub fn voice_rows(
         };
         changed.settings = true;
     }
-    changed.settings |= drag_by(&input.picture, &mut s.strength, 0.005, 0.0..=1.0)
-        | value_control(ui, &row, &input, &mut s.strength, 0.01, 0.0..=1.0, 1.0);
 
     // ---- Speech gate (voice gate) -------------------------------------
     let row = Row {
         id: "voice",
         on: Some(s.voice_gate),
         title: "Speech gate",
-        explain: "Opens for any speech",
+        explain: "Lets sound through when it detects speech.",
+        help: "Move right if noise opens the gate. Move left if it cuts off quiet words. The marker shows speech probability and turns green when the gate opens. TV dialogue can also open it.",
         value: format!("{:.0}%", s.voice_threshold * 100.0),
         unit: "%",
         value_link: None,
-        cursor: CursorIcon::ResizeVertical,
+        labels: ("Less strict", "More strict"),
+        range: VOICE_RANGE,
+        step: 0.01,
+        default: VOICE_THRESHOLD,
+        marker: frames
+            .last()
+            .map(|f| (f.prob, if f.voice_gate > 0.5 { GREEN } else { VIOLET })),
     };
-    let threshold = s.voice_threshold;
-    let prob_y = |r: Rect, prob: f32| r.bottom() - prob.clamp(0.0, 1.0) * r.height();
-    let input = draw_row(ui, &row, |p, r, _| {
-        if live {
-            shade(
-                p,
-                r,
-                frames,
-                |f| f.voice_gate > 0.5,
-                output_color.gamma_multiply(0.16),
-            );
-            trace(p, r, frames, |f| prob_y(r, f.prob), input_color);
-        }
-        dashed(p, r, prob_y(r, threshold), input_color);
-        if !live {
-            idle(p, r, "Speech above the line passes", weak, background);
-        }
-    });
+    let input = effect_slider(ui, &row, &mut s.voice_threshold);
+    changed.settings |= input.picture.changed();
     changed.settings |= toggle(input.switched, &mut s.voice_gate);
-    changed.settings |= drag_to(
-        &input.picture,
-        input.picture.rect,
-        &mut s.voice_threshold,
-        |pos, rect| {
-            let r = rect.shrink2(Vec2::new(4.0, 2.0));
-            (((r.bottom() - pos.y) / r.height()) * 100.0)
-                .round()
-                .clamp(5.0, 95.0)
-                / 100.0
-        },
-    ) | value_control(
-        ui,
-        &row,
-        &input,
-        &mut s.voice_threshold,
-        0.01,
-        VOICE_RANGE,
-        VOICE_THRESHOLD,
-    );
 
     // ---- Quiet cut-off (level gate) --------------------------------------
     let row = Row {
         id: "level",
         on: Some(s.gate),
         title: "Quiet cut-off",
-        explain: "Mutes anything below a level",
+        explain: "Mutes sounds quieter than the level you set.",
+        help: "The marker shows your input level. Set the threshold above room noise but below your quietest words. Move left if soft speech gets muted.",
         value: format!("{:.0} dB", s.gate_threshold_db),
         unit: "dB",
         value_link: None,
-        cursor: CursorIcon::ResizeVertical,
+        labels: ("Less strict", "More strict"),
+        range: GATE_THRESHOLD_RANGE,
+        step: 1.0,
+        default: -50.0,
+        marker: frames
+            .last()
+            .map(|f| (f.input_db, if f.level_gate > 0.5 { GREEN } else { RED })),
     };
-    let gate_db = s.gate_threshold_db;
-    let input = draw_row(ui, &row, |p, r, on| {
-        if live {
-            if on {
-                shade(
-                    p,
-                    r,
-                    frames,
-                    |f| f.level_gate < 0.5,
-                    RED.gamma_multiply(0.12),
-                );
-            }
-            trace(p, r, frames, |f| level_y(r, f.input_db), weak);
-        }
-        dashed(p, r, level_y(r, gate_db), threshold_color);
-        if !live {
-            idle(p, r, "Audio below the line is muted", weak, background);
-        }
-    });
+    let input = effect_slider(ui, &row, &mut s.gate_threshold_db);
+    changed.settings |= input.picture.changed();
     changed.settings |= toggle(input.switched, &mut s.gate);
-    changed.settings |= drag_to(
-        &input.picture,
-        input.picture.rect,
-        &mut s.gate_threshold_db,
-        |pos, rect| {
-            let r = rect.shrink2(Vec2::new(4.0, 2.0));
-            let db = FLOOR_DB * (pos.y - r.top()) / r.height();
-            db.round()
-                .clamp(*GATE_THRESHOLD_RANGE.start(), *GATE_THRESHOLD_RANGE.end())
-        },
-    ) | value_control(
-        ui,
-        &row,
-        &input,
-        &mut s.gate_threshold_db,
-        1.0,
-        GATE_THRESHOLD_RANGE,
-        -50.0,
-    );
 
     // ---- Even voice (automatic leveling) -----------------------------------
     let row = Row {
         id: "even",
         on: Some(s.level_voice),
         title: "Keep my voice even",
-        explain: "Raises quiet speech, lowers loud",
+        explain: "Boosts soft words and lowers loud ones to even out speech.",
+        help: "The slider sets the target volume. Move right for louder speech or left for quieter speech. Automatic adjustments are limited to 18 dB.",
         value: format!("{:.0} dB", s.level_target_db),
         unit: "dB",
         value_link: None,
-        cursor: CursorIcon::ResizeVertical,
+        labels: ("Quieter", "Louder"),
+        range: LEVEL_TARGET_RANGE,
+        step: 1.0,
+        default: LEVEL_TARGET_DB,
+        marker: None,
     };
-    let target_db = s.level_target_db;
-    let input = draw_row(ui, &row, |p, r, _| {
-        if live {
-            trace(p, r, frames, |f| level_y(r, f.output_db), output_color);
-        }
-        dashed(p, r, level_y(r, target_db), threshold_color);
-        if !live {
-            idle(p, r, "Speech stays near the line", weak, background);
-        }
-    });
+    let input = effect_slider(ui, &row, &mut s.level_target_db);
+    changed.settings |= input.picture.changed();
     changed.settings |= toggle(input.switched, &mut s.level_voice);
-    changed.settings |= drag_to(
-        &input.picture,
-        input.picture.rect,
-        &mut s.level_target_db,
-        |pos, rect| {
-            let r = rect.shrink2(Vec2::new(4.0, 2.0));
-            let db = FLOOR_DB * (pos.y - r.top()) / r.height();
-            db.round()
-                .clamp(*LEVEL_TARGET_RANGE.start(), *LEVEL_TARGET_RANGE.end())
-        },
-    ) | value_control(
-        ui,
-        &row,
-        &input,
-        &mut s.level_target_db,
-        1.0,
-        LEVEL_TARGET_RANGE,
-        LEVEL_TARGET_DB,
-    );
 
     // ---- Mic output --------------------------------------------------------
     let row = Row {
         id: "out",
         on: None,
         title: "Mic output",
-        explain: "Level before soundboard",
+        explain: "Adjusts your processed voice without changing clip volume.",
+        help: "Use this to balance your voice against soundboard clips after noise removal and leveling. Lower it if your voice is too loud in the mix.",
         value: format!("{:+.1} dB", s.output_gain_db),
         unit: "dB",
         value_link: None,
-        cursor: CursorIcon::ResizeVertical,
+        labels: ("Quieter", "Louder"),
+        range: OUTPUT_GAIN_RANGE,
+        step: 0.5,
+        default: 0.0,
+        marker: None,
     };
-    let input = draw_row(ui, &row, |p, r, _| {
-        db_grid(p, r, weak);
-        p.rect_filled(
-            Rect::from_x_y_ranges(r.x_range(), r.top()..=level_y(r, -6.0)),
-            0.0,
-            RED.gamma_multiply(0.12),
-        );
-        if live {
-            area_fill(
-                p,
-                r,
-                frames,
-                |f| level_y(r, f.output_db),
-                output_color.gamma_multiply(0.16),
-            );
-            trace(p, r, frames, |f| level_y(r, f.output_db), output_color);
-        } else {
-            idle(p, r, "Processed mic level", weak, background);
-        }
-    });
-    changed.settings |= drag_by(
-        &input.picture,
-        &mut s.output_gain_db,
-        0.25,
-        OUTPUT_GAIN_RANGE,
-    ) | value_control(
-        ui,
-        &row,
-        &input,
-        &mut s.output_gain_db,
-        0.5,
-        OUTPUT_GAIN_RANGE,
-        0.0,
-    );
+    let input = effect_slider(ui, &row, &mut s.output_gain_db);
+    changed.settings |= input.picture.changed();
 
     // ---- Hear yourself (headphone monitor) --------------------------------
     let row = Row {
         id: "monitor",
         on: Some(s.monitor),
         title: "Hear yourself",
-        explain: "Processed mic in your headphones",
+        explain: "Plays your processed voice back through your headphones.",
+        help: "Adjust how loud you sound to yourself. Other people hear the same level. Choose your monitor output under Routing and use headphones to avoid feedback.",
         value: format!("{:.0}%", s.monitor_volume * 100.0),
         unit: "%",
         value_link: None,
-        cursor: CursorIcon::ResizeHorizontal,
+        labels: ("Quieter", "Louder"),
+        range: 0.0..=1.0,
+        step: 0.01,
+        default: 1.0,
+        marker: None,
     };
-    let volume = s.monitor_volume;
-    let input = draw_row(ui, &row, |p, r, _| {
-        let bar = Rect::from_center_size(r.center(), Vec2::new(r.width(), 8.0));
-        p.rect_filled(bar, 4.0, weak.gamma_multiply(0.22));
-        let fill_right = bar.left() + bar.width() * volume;
-        p.rect_filled(
-            Rect::from_min_max(bar.min, Pos2::new(fill_right, bar.bottom())),
-            4.0,
-            output_color,
-        );
-        if volume > 0.0 {
-            p.circle_filled(
-                Pos2::new(
-                    fill_right.clamp(bar.left() + 5.0, bar.right() - 5.0),
-                    bar.center().y,
-                ),
-                5.0,
-                Color32::WHITE,
-            );
-        }
-    });
-    if toggle(input.switched, &mut s.monitor) {
-        changed.monitor = true;
-        changed.settings = true;
-    }
-    changed.settings |= drag_to(
-        &input.picture,
-        input.picture.rect,
-        &mut s.monitor_volume,
-        |pos, rect| {
-            let r = rect.shrink2(Vec2::new(4.0, 2.0));
-            (((pos.x - r.left()) / r.width()) * 100.0)
-                .round()
-                .clamp(0.0, 100.0)
-                / 100.0
-        },
-    ) | value_control(
-        ui,
-        &row,
-        &input,
-        &mut s.monitor_volume,
-        0.01,
-        0.0..=1.0,
-        1.0,
-    );
+    let input = effect_slider(ui, &row, &mut s.monitor_volume);
+    changed.settings |= input.picture.changed();
+    changed.monitor = toggle(input.switched, &mut s.monitor);
+    changed.settings |= changed.monitor;
 
     changed.pictures = ui
         .data(|d| d.get_temp::<Vec<(String, Rect)>>(Id::new("row pictures")))
@@ -1043,48 +826,6 @@ fn reset_on_double_click(picture: &egui::Response, value: &mut f32, default: f32
         *value = default;
     }
     reset
-}
-
-/// The frequency under x in the rumble picture (log scale).
-fn freq_at(rect: Rect, x: f32) -> f32 {
-    let (lo, hi) = (RUMBLE_SPAN.0.log10(), RUMBLE_SPAN.1.log10());
-    10f32.powf(lo + ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) * (hi - lo))
-}
-
-fn freq_x(rect: Rect, hz: f32) -> f32 {
-    let (lo, hi) = (RUMBLE_SPAN.0.log10(), RUMBLE_SPAN.1.log10());
-    rect.left() + (hz.log10() - lo) / (hi - lo) * rect.width()
-}
-
-/// The filter's curve from low pitch (left) to high: what's under it is cut.
-fn rumble_picture(p: &egui::Painter, r: Rect, cutoff_hz: f32, weak: Color32, tone: Color32) {
-    let (min_db, max_db) = (-40.0, 3.0);
-    let y =
-        |db: f32| r.top() + (max_db - db.clamp(min_db, max_db)) / (max_db - min_db) * r.height();
-    let points: Vec<Pos2> = (0..=48)
-        .map(|i| {
-            let hz = freq_at(r, r.left() + r.width() * i as f32 / 48.0);
-            Pos2::new(freq_x(r, hz), y(dsp::highpass_response_db(hz, cutoff_hz)))
-        })
-        .collect();
-    let cut = freq_x(r, cutoff_hz);
-    p.rect_filled(
-        Rect::from_x_y_ranges(r.left()..=cut, r.y_range()),
-        0.0,
-        tone.gamma_multiply(0.14),
-    );
-    p.add(Shape::line(points, Stroke::new(1.5, tone)));
-    p.line_segment(
-        [Pos2::new(cut, r.top()), Pos2::new(cut, r.bottom())],
-        Stroke::new(2.0, tone),
-    );
-    p.text(
-        r.right_bottom() - Vec2::new(2.0, 1.0),
-        Align2::RIGHT_BOTTOM,
-        "low · high pitch",
-        FontId::proportional(10.0),
-        weak,
-    );
 }
 
 /// Consume vertical wheel input for the active control. Keep fractional
@@ -1226,7 +967,7 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> (Changed, egui::FullOutput) {
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(620.0, 420.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(620.0, 540.0))),
             events,
             ..Default::default()
         };
@@ -1938,6 +1679,37 @@ mod tests {
     }
 
     #[test]
+    fn effect_sliders_map_clicks_to_the_full_horizontal_range() {
+        for (id, low, high) in [
+            ("mic", -12.0, 24.0),
+            ("level", -80.0, -20.0),
+            ("even", -30.0, -12.0),
+            ("out", -24.0, 12.0),
+            ("monitor", 0.0, 1.0),
+            ("rumble", 40.0, 200.0),
+            ("noise", 0.0, 1.0),
+            ("voice", 0.05, 0.95),
+        ] {
+            for fraction in [0.0, 0.5, 1.0] {
+                let ctx = egui::Context::default();
+                let mut s = Settings::default();
+                let rect = picture(&ctx, &mut s, id);
+                let pos = Pos2::new(
+                    egui::lerp(rect.x_range(), fraction)
+                        .clamp(rect.left() + 1.0, rect.right() - 1.0),
+                    rect.top() + 4.0,
+                );
+                click(&ctx, &mut s, &mut 1.0, pos);
+                let actual = *setting_mut(&mut s, id);
+                assert!(
+                    (actual - egui::lerp(low..=high, fraction)).abs() < 1e-5,
+                    "{id} at {fraction}: {actual}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn switches_turn_settings_on_and_off() {
         let ctx = egui::Context::default();
         let mut s = Settings::default();
@@ -1998,17 +1770,20 @@ mod tests {
             &ctx,
             &mut s,
             &mut before_off,
-            mic.center(),
-            mic.center() - Vec2::new(0.0, 20.0),
+            mic.center() - Vec2::new(60.0, 0.0),
+            Pos2::new(
+                egui::remap(5.5, INPUT_GAIN_RANGE, slider_track(mic)),
+                mic.center().y,
+            ),
         );
         assert!(
-            (s.input_gain_db - 5.0).abs() < 1e-4,
+            (s.input_gain_db - 5.5).abs() < 1e-4,
             "gain includes the final movement on release: {}",
             s.input_gain_db
         );
 
         let rumble = picture(&ctx, &mut s, "rumble");
-        let target = freq_x(rumble.shrink2(Vec2::new(4.0, 2.0)), 150.0);
+        let target = egui::remap(150.0, HIGHPASS_RANGE, slider_track(rumble));
         drag(
             &ctx,
             &mut s,
@@ -2024,8 +1799,8 @@ mod tests {
 
         let voice = picture(&ctx, &mut s, "voice");
         let tenth = Pos2::new(
-            voice.center().x,
-            voice.bottom() - 2.0 - (voice.height() - 4.0) * 0.1,
+            egui::remap(0.1, VOICE_RANGE, slider_track(voice)),
+            voice.center().y,
         );
         drag(&ctx, &mut s, &mut before_off, voice.center(), tenth);
         assert!(
@@ -2094,7 +1869,7 @@ mod tests {
             })
             .collect();
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(620.0, 420.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(620.0, 540.0))),
             ..Default::default()
         };
         let output = ctx.run_ui(input, |ui| {
